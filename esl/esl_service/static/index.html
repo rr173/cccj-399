@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>电子价签跨门店调拨后台 · 演示控制台</title>
+<style>
+  :root { --bd:#d0d7de; --ok:#1a7f37; --bad:#cf222e; --muted:#57606a; }
+  * { box-sizing: border-box; }
+  body { font-family: "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+         margin: 0; background: #f6f8fa; color: #1f2328; }
+  header { background: #24292f; color: #fff; padding: 14px 24px; }
+  header h1 { font-size: 18px; margin: 0; }
+  header p { margin: 4px 0 0; font-size: 12px; color: #9da7b1; }
+  main { max-width: 1180px; margin: 0 auto; padding: 16px 24px 60px; }
+  section { background: #fff; border: 1px solid var(--bd); border-radius: 8px;
+            padding: 14px 16px; margin-top: 14px; }
+  h2 { font-size: 15px; margin: 0 0 10px; }
+  h2 .tip { font-weight: normal; font-size: 12px; color: var(--muted); margin-left: 8px; }
+  button { background: #1f6feb; color: #fff; border: 0; border-radius: 6px;
+           padding: 6px 14px; font-size: 13px; cursor: pointer; margin: 2px 4px 2px 0; }
+  button.gray { background: #57606a; }
+  button.red { background: #cf222e; }
+  button:disabled { opacity: .5; cursor: default; }
+  input, select { border: 1px solid var(--bd); border-radius: 6px; padding: 5px 8px;
+                  font-size: 13px; margin: 2px 4px 2px 0; }
+  input { width: 130px; }
+  pre { background: #0d1117; color: #c9d1d9; border-radius: 6px; padding: 10px 12px;
+        font-size: 12px; overflow: auto; max-height: 340px; margin: 8px 0 0; }
+  .log { font-family: ui-monospace, monospace; font-size: 12.5px; line-height: 1.7;
+         max-height: 300px; overflow: auto; }
+  .log .ok { color: var(--ok); } .log .bad { color: var(--bad); }
+  .log .step { color: #1f6feb; font-weight: 600; }
+  table { border-collapse: collapse; width: 100%; font-size: 12.5px; margin-top: 8px; }
+  th, td { border: 1px solid var(--bd); padding: 4px 8px; text-align: left; }
+  th { background: #f6f8fa; }
+  .pill { display: inline-block; border-radius: 10px; padding: 1px 8px; font-size: 11px; }
+  .pill.CONFIRMED, .pill.VALID, .pill.ACCEPTED { background: #dafbe1; color: var(--ok); }
+  .pill.PENDING { background: #fff8c5; color: #7d4e00; }
+  .pill.REJECTED, .pill.INVALID { background: #ffebe9; color: var(--bad); }
+  .row { display: flex; gap: 18px; flex-wrap: wrap; }
+  .row > div { flex: 1; min-width: 340px; }
+  .muted { color: var(--muted); font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>电子价签（ESL）跨门店调拨后台 · 演示控制台</h1>
+  <p>事件溯源 + Lamport 逻辑时钟 · 离线改价 · 迟到凭据补票 · 历史展示批纠正 · 消费者理赔</p>
+</header>
+<main>
+  <section>
+    <h2>① 示例场景 <span class="tip">同一标签 ESL-1：甲店 10 元 → 调拨乙店 8 元 → 甲店凭据迟到</span></h2>
+    <button id="btn-run">▶ 一键运行示例场景</button>
+    <button id="btn-reset" class="red">清空重来</button>
+    <span class="muted">前端内置确定性模拟手持终端与逻辑时钟（固定终端号 + 本地序号 + Lamport）。</span>
+    <div id="scenario-log" class="log"></div>
+  </section>
+
+  <section>
+    <h2>② 门店查询 <span class="tip">当前在架价（confirmed 与 pending 分列）/ 已核对历史显示区间 / 理赔依据</span></h2>
+    <div class="row">
+      <div>
+        标签 <input id="q-label" value="ESL-1">
+        门店 <select id="q-store"><option value="jia">甲店 jia</option><option value="yi">乙店 yi</option></select>
+        <br>
+        <button id="btn-current">当前在架价</button>
+        <button id="btn-history">历史显示区间</button>
+        <button id="btn-basis">理赔依据</button>
+        <button id="btn-changes" class="gray">全部改价单</button>
+      </div>
+      <div>
+        <button id="btn-events" class="gray">事件日志</button>
+        <button id="btn-state" class="gray">全量状态</button>
+      </div>
+    </div>
+    <pre id="query-result">（结果以 JSON 显示）</pre>
+  </section>
+
+  <section>
+    <h2>③ 手动操作</h2>
+    <div class="row">
+      <div>
+        <h2 style="font-size:13px">消费者理赔登记 <span class="tip">只有曾实际展示且未被纠正的价格可理赔</span></h2>
+        凭据号 <input id="c-ticket" value="T-MANUAL-1">
+        门店 <select id="c-store"><option value="jia">甲店 jia</option><option value="yi">乙店 yi</option></select>
+        标签 <input id="c-label" value="ESL-1">
+        价格(元) <input id="c-price" value="10" style="width:70px">
+        <button id="btn-claim">登记理赔</button>
+      </div>
+      <div>
+        <h2 style="font-size:13px">总部纠正历史展示批 <span class="tip">摆错标价时纠正指定区间</span></h2>
+        区间ID <input id="x-interval" placeholder="iv-..." style="width:220px">
+        原因 <input id="x-reason" value="摆错标价">
+        <button id="btn-correct">纠正(作废)</button>
+      </div>
+    </div>
+    <pre id="action-result">（操作结果）</pre>
+  </section>
+
+  <section>
+    <h2>④ 历史显示区间一览 <span class="tip">已核对 = 由手持机写入确认产生；纠正后不再进入理赔依据</span></h2>
+    <div id="intervals-table"></div>
+  </section>
+</main>
+<script src="/app.js"></script>
+</body>
+</html>

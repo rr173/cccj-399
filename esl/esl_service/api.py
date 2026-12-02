@@ -1,0 +1,237 @@
+"""纯标准库 HTTP API + 静态前端服务。
+
+路由（全部 JSON 输入输出）：
+  POST /api/stores                       登记门店        {store_id, name}
+  POST /api/labels                       登记标签        {label_id, note}
+  POST /api/labels/{id}/assign           挂牌            {store_id, assignment_id?, reported_ltime?}
+  POST /api/labels/{id}/return           退回            {store_id?, reported_ltime?}
+  POST /api/labels/{id}/transfer         调拨            {to_store_id, assignment_id?, reported_ltime?}
+  POST /api/price-changes                创建改价单      {change_id, store_id, label_id, price|price_cents, change_ltime?}
+  POST /api/confirmations                写入确认(补票)  {confirmation_id, terminal_id, store_id, label_id,
+                                                        price|price_cents, write_ltime, change_id?, change_ltime?, terminal_seq?}
+  POST /api/corrections                  纠正展示批      {correction_id, interval_id, action, replacement_price?, reason}
+  POST /api/claims                       登记消费者凭据  {ticket_id, store_id, label_id, claimed_price|claimed_price_cents, seen_ltime?}
+  GET  /api/labels/{id}/current?store_id= 当前在架价（confirmed 与 pending 分列）
+  GET  /api/labels/{id}/history?store_id=  已核对的历史显示区间
+  GET  /api/labels/{id}/changes            全部改价单（含 REJECTED）
+  GET  /api/labels/{id}/claim-basis?store_id= 理赔依据
+  GET  /api/claims/{ticket_id}             查询消费者凭据（重启后仍可查）
+  GET  /api/events                         事件日志
+  GET  /api/state                          全量投影快照
+  POST /api/admin/reset                    清空（仅演示用）
+  GET  /                                   演示前端
+"""
+from __future__ import annotations
+
+import json
+import re
+import threading
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from .domain import DomainError, ESLService, yuan_to_cents
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+def _price_cents(body: dict, *names) -> int:
+    """从请求体解析价格：price（元，数字）或 price_cents（分，整数）。"""
+    for name in names:
+        if name.endswith("_cents") and name in body and body[name] is not None:
+            return int(body[name])
+    for name in names:
+        if not name.endswith("_cents") and name in body and body[name] is not None:
+            return yuan_to_cents(body[name])
+    raise DomainError("MISSING_PRICE", f"缺少价格字段（{'/'.join(names)}）")
+
+
+class Api:
+    """把 HTTP 层与领域服务解耦，便于测试。"""
+
+    def __init__(self, service: ESLService):
+        self.service = service
+        self.lock = threading.Lock()
+
+    # ---------------- 命令 ----------------
+    def post(self, path: str, body: dict):
+        with self.lock:
+            return self._post(path, body or {})
+
+    def _post(self, path: str, body: dict):
+        s = self.service
+        if path == "/api/stores":
+            return s.register_store(_req(body, "store_id"), body.get("name", ""))
+        if path == "/api/labels":
+            return s.register_label(_req(body, "label_id"), body.get("note", ""))
+        m = re.fullmatch(r"/api/labels/([^/]+)/(assign|return|transfer)", path)
+        if m:
+            label_id, action = m.group(1), m.group(2)
+            if action == "assign":
+                return s.assign_label(label_id, _req(body, "store_id"),
+                                      assignment_id=body.get("assignment_id"),
+                                      reported_ltime=body.get("reported_ltime"))
+            if action == "return":
+                return s.return_label(label_id, store_id=body.get("store_id"),
+                                      reported_ltime=body.get("reported_ltime"))
+            return s.transfer_label(label_id, _req(body, "to_store_id"),
+                                    assignment_id=body.get("assignment_id"),
+                                    reported_ltime=body.get("reported_ltime"))
+        if path == "/api/price-changes":
+            change = s.create_price_change(
+                _req(body, "change_id"), _req(body, "store_id"),
+                _req(body, "label_id"),
+                _price_cents(body, "price", "price_cents"),
+                change_ltime=body.get("change_ltime"),
+            )
+            return change
+        if path == "/api/confirmations":
+            return s.confirm_write(
+                _req(body, "confirmation_id"), _req(body, "terminal_id"),
+                _req(body, "store_id"), _req(body, "label_id"),
+                _price_cents(body, "price", "price_cents"),
+                _req(body, "write_ltime"),
+                change_id=body.get("change_id"),
+                change_ltime=body.get("change_ltime"),
+                terminal_seq=body.get("terminal_seq"),
+            )
+        if path == "/api/corrections":
+            replacement = None
+            if body.get("replacement_price") is not None:
+                replacement = yuan_to_cents(body["replacement_price"])
+            elif body.get("replacement_price_cents") is not None:
+                replacement = int(body["replacement_price_cents"])
+            return s.correct_interval(
+                _req(body, "correction_id"), _req(body, "interval_id"),
+                action=body.get("action", "VOID"),
+                replacement_price_cents=replacement,
+                reason=body.get("reason", ""),
+            )
+        if path == "/api/claims":
+            return s.file_claim(
+                _req(body, "ticket_id"), _req(body, "store_id"),
+                _req(body, "label_id"),
+                _price_cents(body, "claimed_price", "claimed_price_cents"),
+                seen_ltime=body.get("seen_ltime"),
+            )
+        if path == "/api/admin/reset":
+            s.event_store.reset()
+            fresh = type(s)(s.event_store, node_id=s.node_id)
+            self.service = fresh
+            return {"reset": True}
+        raise DomainError("NOT_FOUND", f"未知路由 POST {path}")
+
+    # ---------------- 查询 ----------------
+    def get(self, path: str, query: dict):
+        with self.lock:
+            return self._get(path, query)
+
+    def _get(self, path: str, query: dict):
+        s = self.service
+        store_id = query.get("store_id", [None])[0]
+        m = re.fullmatch(r"/api/labels/([^/]+)/(current|history|changes|claim-basis)", path)
+        if m:
+            label_id, what = m.group(1), m.group(2)
+            if what == "current":
+                return s.get_current(label_id, store_id=store_id)
+            if what == "history":
+                return s.get_history(label_id, store_id=store_id)
+            if what == "changes":
+                return {"label_id": label_id, "changes": s.list_changes(label_id)}
+            if not store_id:
+                raise DomainError("MISSING_STORE", "claim-basis 需要 store_id 参数")
+            return s.get_claim_basis(label_id, store_id)
+        m = re.fullmatch(r"/api/claims/([^/]+)", path)
+        if m:
+            return s.get_claim(m.group(1))
+        if path == "/api/events":
+            return {"events": s.event_store.load_all()}
+        if path == "/api/state":
+            return s.snapshot()
+        raise DomainError("NOT_FOUND", f"未知路由 GET {path}")
+
+
+def _req(body: dict, key: str):
+    value = body.get(key)
+    if value is None or value == "":
+        raise DomainError("MISSING_FIELD", f"缺少字段 {key}")
+    return value
+
+
+class Handler(BaseHTTPRequestHandler):
+    api: Api = None  # 由 make_server 注入
+
+    # ---- 工具 ----
+    def _send_json(self, code: int, obj):
+        data = json.dumps(obj, ensure_ascii=False, default=str).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _send_static(self, path: Path, content_type: str):
+        data = path.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _read_body(self) -> dict:
+        length = int(self.headers.get("Content-Length") or 0)
+        if length == 0:
+            return {}
+        raw = self.rfile.read(length)
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            raise DomainError("BAD_JSON", "请求体不是合法 JSON")
+
+    def _handle(self, method: str):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        try:
+            if method == "GET" and path == "/":
+                return self._send_static(STATIC_DIR / "index.html", "text/html; charset=utf-8")
+            if method == "GET" and path == "/app.js":
+                return self._send_static(STATIC_DIR / "app.js", "application/javascript; charset=utf-8")
+            if method == "POST":
+                result = self.api.post(path, self._read_body())
+                return self._send_json(200, _jsonable(result))
+            if method == "GET":
+                query = urllib.parse.parse_qs(parsed.query)
+                result = self.api.get(path, query)
+                return self._send_json(200, _jsonable(result))
+            raise DomainError("METHOD_NOT_ALLOWED", method)
+        except DomainError as e:
+            code = 404 if e.code in ("NOT_FOUND", "UNKNOWN_TICKET") else 409
+            self._send_json(code, {"error": e.code, "message": e.message})
+        except Exception as e:  # noqa: BLE001 - 兜底，返回 500 而不中断服务
+            self._send_json(500, {"error": "INTERNAL", "message": str(e)})
+
+    def do_GET(self):
+        self._handle("GET")
+
+    def do_POST(self):
+        self._handle("POST")
+
+    def log_message(self, fmt, *args):  # 静音访问日志
+        pass
+
+
+def _jsonable(obj):
+    from .clock import LTime
+    if isinstance(obj, LTime):
+        return obj.to_dict()
+    if isinstance(obj, dict):
+        return {k: _jsonable(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_jsonable(v) for v in obj]
+    return obj
+
+
+def make_server(service: ESLService, host: str = "127.0.0.1", port: int = 8080):
+    api = Api(service)
+    handler = type("BoundHandler", (Handler,), {"api": api})
+    return ThreadingHTTPServer((host, port), handler)
