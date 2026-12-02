@@ -89,5 +89,63 @@ def main():
     print(f"   纠正后理赔判定: {claim['status']}")
 
 
+def decommission_scenario():
+    """门店清退示例：甲店有效理赔 -> 登记待付款 -> 冻结清理 -> 付款仍可结清。"""
+    svc = ESLService(EventStore(":memory:"), node_id="hq")
+    svc.register_store("jia", "甲店")
+    svc.register_store("yi", "乙店")
+    svc.register_label("ESL-1", "可跨店转借价签")
+    svc.register_label("ESL-2", "另一块签")
+
+    print("== 1. 甲店展示 10 元，消费者凭据有效 ==")
+    svc.assign_label("ESL-1", "jia", assignment_id="asg-jia-1")
+    svc.assign_label("ESL-2", "jia", assignment_id="asg-jia-2")
+    svc.create_price_change("jia-PC-1", "jia", "ESL-1", 1000,
+                            change_ltime={"counter": 2, "node": "store:jia"})
+    svc.confirm_write("W-JIA-1", "TERM-JIA-1", "jia", "ESL-1", 1000,
+                      {"counter": 3, "node": "term:jia"}, change_id="jia-PC-1")
+    claim = svc.file_claim("T-1", "jia", "ESL-1", 1000)
+    print(f"   凭据判定: {claim['status']}")
+
+    print("== 2. 总部凭有效凭据登记待付款项，并结清其中一笔 ==")
+    print("  ", svc.register_payment("PAY-1", "jia", "T-1", 1000))
+    svc.file_claim("T-2", "jia", "ESL-1", 1000)
+    print("  ", svc.register_payment("PAY-2", "jia", "T-2", 600))
+    svc.settle_payment("PAY-1")
+
+    print("== 3. 受理清退：冻结 -> 清理 -> 完成；只保留冻结时尚待付的付款 ==")
+    result = svc.decommission_store("jia")
+    print(f"   清退状态: {result['state']}；保留付款: {result['payments']}")
+
+    print("== 4. 清退后：原门店不可再注册；原资料查询不到 ==")
+    try:
+        svc.register_store("jia", "甲店复业")
+    except Exception as e:
+        print("  ", e)
+    try:
+        svc.get_claim("T-1")
+    except Exception as e:
+        print("  ", e)
+
+    print("== 5. 甲店标签释放，可正常挂牌到乙店；乙店继续工作 ==")
+    svc.assign_label("ESL-1", "yi", assignment_id="asg-yi-1")
+    svc.create_price_change("yi-PC-1", "yi", "ESL-1", 800,
+                            change_ltime={"counter": 10, "node": "store:yi"})
+    svc.confirm_write("W-YI-1", "TERM-YI-1", "yi", "ESL-1", 800,
+                      {"counter": 11, "node": "term:yi"}, change_id="yi-PC-1")
+    print("   乙店当前在架价:",
+          yuan(svc.get_current("ESL-1", store_id="yi")["confirmed"]["price_cents"]))
+    print("   甲店历史查询:",
+          svc.get_history("ESL-1", store_id="jia")["intervals"])
+
+    print("== 6. 清退后凭付款编号仍可查询与结清 ==")
+    print("  ", svc.get_payment("PAY-2"))
+    print("  ", svc.settle_payment("PAY-2"))
+
+
 if __name__ == "__main__":
-    main()
+    import sys
+    if "--decommission" in sys.argv:
+        decommission_scenario()
+    else:
+        main()

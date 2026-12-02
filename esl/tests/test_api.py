@@ -120,6 +120,65 @@ class HttpTest(unittest.TestCase):
         code, body = self.http("GET", "/api/claims/NOPE")
         self.assertEqual(code, 404)
 
+    def test_decommission_and_payments_over_http(self):
+        self.http("POST", "/api/admin/reset")
+        for sid, name in (("jia", "甲店"), ("yi", "乙店")):
+            code, _ = self.http("POST", "/api/stores", {"store_id": sid, "name": name})
+            self.assertEqual(code, 200)
+        self.http("POST", "/api/labels", {"label_id": "ESL-1"})
+        self.http("POST", "/api/labels/ESL-1/assign", {"store_id": "jia"})
+        self.http("POST", "/api/price-changes", {
+            "change_id": "jia-PC-1", "store_id": "jia", "label_id": "ESL-1",
+            "price": 10, "change_ltime": {"counter": 2, "node": "store:jia"}})
+        self.http("POST", "/api/confirmations", {
+            "confirmation_id": "W-JIA-1", "terminal_id": "TERM-JIA-1",
+            "store_id": "jia", "label_id": "ESL-1", "price": 10,
+            "change_id": "jia-PC-1",
+            "write_ltime": {"counter": 3, "node": "term:jia"}})
+        code, claim = self.http("POST", "/api/claims", {
+            "ticket_id": "T-1", "store_id": "jia", "label_id": "ESL-1",
+            "claimed_price": 10})
+        self.assertEqual(claim["status"], "VALID")
+
+        code, pay = self.http("POST", "/api/payments", {
+            "payment_id": "PAY-1", "store_id": "jia", "claim_id": "T-1",
+            "amount": 10})
+        self.assertEqual(code, 200)
+        self.assertEqual(pay["status"], "PENDING")
+
+        code, decom = self.http("POST", "/api/decommissions", {"store_id": "jia"})
+        self.assertEqual(code, 200)
+        self.assertEqual(decom["state"], "COMPLETED")
+        self.assertEqual(decom["payments"][0]["payment_id"], "PAY-1")
+
+        # 清退后按付款编号可查询与结清
+        self.assertEqual(self.http("GET", "/api/payments/PAY-1")[0], 200)
+        code, settled = self.http("POST", "/api/payments/PAY-1/settle")
+        self.assertEqual(code, 200)
+        self.assertEqual(settled["status"], "SETTLED")
+
+        # 清退后：原门店不可再注册、凭据不可查、事件日志无该店资料
+        code, body = self.http("POST", "/api/stores", {"store_id": "jia"})
+        self.assertEqual(code, 409)
+        self.assertEqual(body["error"], "STORE_DECOMMISSIONED")
+        self.assertEqual(self.http("GET", "/api/claims/T-1")[0], 404)
+        code, events = self.http("GET", "/api/events")
+        self.assertFalse([e for e in events["events"]
+                          if e["payload"].get("store_id") == "jia"])
+        # 清退结果与全量状态仍可按门店编号查看
+        code, dec = self.http("GET", "/api/decommissions/jia")
+        self.assertEqual(dec["state"], "COMPLETED")
+        code, state = self.http("GET", "/api/state")
+        self.assertNotIn("jia", [s["store_id"] for s in state["stores"]])
+        self.assertIn("jia", [d["store_id"] for d in state["decommissioned"]])
+        # 标签已释放，可重新挂牌到其他门店
+        code, asg = self.http("POST", "/api/labels/ESL-1/assign",
+                              {"store_id": "yi"})
+        self.assertEqual(code, 200)
+        self.assertEqual(asg["store_id"], "yi")
+        # 还原演示环境，避免影响同一服务上的其他测试
+        self.http("POST", "/api/admin/reset")
+
     def test_frontend_served(self):
         url = f"http://127.0.0.1:{self.port}/"
         with urllib.request.urlopen(url) as resp:

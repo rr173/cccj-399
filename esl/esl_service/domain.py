@@ -1,4 +1,4 @@
-"""领域核心：换价、展签移交、写入确认（补票）、纠正、理赔。
+"""领域核心：换价、展签移交、写入确认（补票）、纠正、理赔、门店清退。
 
 设计要点
 ========
@@ -13,18 +13,22 @@
      允许补录为 PENDING。
 4. 写入确认可迟到（补票）：即使总部已收到退回/调拨消息，只要改价单有效，
    确认仍被接受，显示区间补入旧租用期的历史。
-   确认必须引用一张已知的改价单（或在确认中携带改价单完整信息以便补录），
-   即"已验证的旧写入事实"。
-5. 显示区间（历史展示批）只由"已确认写入"产生：只下发未确认的价格
-   从未实际展示，不能进入消费者理赔依据。
-6. 理赔依据按 (物理签, 门店) 隔离：礼券/货架更换后的新标签不承接旧价责任。
-7. 终态价与待发送价即使数值相同，也以状态区分（CONFIRMED vs PENDING）。
+5. 显示区间（历史展示批）只由"已确认写入"产生。
+6. 理赔依据按 (物理签, 门店) 隔离。
+7. 终态价与待发送价即使数值相同，也以状态区分。
+8. 门店清退：受理即冻结该店；冻结后旧终端改价、确认、更正、理赔一律拒绝，
+   门店编号不可再注册。清退只保留冻结时尚待付的付款单（付款编号、门店编号、
+   金额、付款状态），清退完成后该店资料不可从旧查询/全量状态/事件日志/
+   SQLite 文件或中间文件恢复，其余门店照常工作。
 """
 from __future__ import annotations
 
+import threading
+import uuid
+
 from . import events as E
 from .clock import LTime, LamportClock
-from .store import EventStore
+from .store import COMPLETED, FROZEN, PAYMENT_PENDING, PAYMENT_SETTLED, EventStore
 
 PENDING = "PENDING"
 CONFIRMED = "CONFIRMED"
@@ -41,6 +45,17 @@ class DomainError(Exception):
         super().__init__(f"{code}: {message}")
         self.code = code
         self.message = message
+
+
+def _serialized(fn):
+    """命令/查询串行化：清退与其它操作并发时按实际受理顺序落定。"""
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return fn(self, *args, **kwargs)
+    return wrapper
 
 
 def _lt(value) -> LTime | None:
@@ -65,6 +80,8 @@ class ESLService:
         self.event_store = event_store
         self.node_id = node_id
         self.clock = LamportClock(node_id)
+        # 命令串行化：清退与付款登记/结清并发时，按实际受理顺序落定。
+        self._lock = threading.RLock()
         # ---- 投影（全部由事件重放得到）----
         self.stores: dict = {}
         self.labels: dict = {}
@@ -77,10 +94,54 @@ class ESLService:
         self.intervals_by_assignment: dict = {}
         self.corrections: dict = {}
         self.claims: dict = {}               # ticket_id -> 消费者凭据
-        # 重启：重放事件日志
+        # ---- 清退 / 付款（清退完成后仍保留的最小事实）----
+        self.decommissioned: dict = {}       # store_id -> {store_id,state,...}
+        self.payments: dict = {}             # payment_id -> {payment_id,store_id,amount_cents,status}
+        self.claim_payments: dict = {}       # claim_id -> payment_id（清退后删除）
+        # 重启：先载入清退登记（决定冻结/不可再注册），再重放事件日志
+        self._reload_from_store()
+        # 中断恢复：FROZEN 的清退从冻结阶段继续完成。
+        # 防御性检查：已标 COMPLETED 但库中仍有该店事件时，同样重新清理，
+        # 以免重启后从残留事件把资料“复活”。
+        for store_id, rec in list(self.decommissioned.items()):
+            if rec["state"] == FROZEN:
+                try:
+                    self._complete_decommission(store_id)
+                except Exception:
+                    # 恢复失败时保持 FROZEN（数据库/投影仍可看到未完成），
+                    # 绝不报告完成；再次重启或显式受理会继续重试。
+                    pass
+            elif rec["state"] == COMPLETED and self._has_store_events(store_id):
+                try:
+                    self._complete_decommission(store_id, force=True)
+                except Exception:
+                    pass
+
+    def _reload_from_store(self) -> None:
+        """按数据库中的事实重建全部内存投影（重启与清理失败回滚共用）。"""
+        self.stores.clear()
+        self.assignments.clear()
+        self.open_assignment.clear()
+        self.changes.clear()
+        self.confirmations.clear()
+        self.rejected_confirmations.clear()
+        self.intervals.clear()
+        self.intervals_by_assignment.clear()
+        self.corrections.clear()
+        self.claims.clear()
+        self.decommissioned = self.event_store.decommission_records()
+        self.payments = {p["payment_id"]: p
+                         for p in self.event_store.list_payments()}
+        self.claim_payments = self.event_store.claim_payment_links()
+        floor = self.event_store.get_meta("clock_floor")
+        if floor:
+            self.clock.counter = max(self.clock.counter, int(floor))
         for ev in self.event_store.load_all():
             self.clock.observe(LTime.parse(ev["ltime"]))
             self._apply(ev)
+        for label_id, aid in list(self.open_assignment.items()):
+            if aid not in self.assignments:
+                self.open_assignment.pop(label_id, None)
 
     # ------------------------------------------------------------------
     # 事件发射与应用
@@ -96,8 +157,8 @@ class ESLService:
             "ltime": lt.to_dict(),
             "payload": payload,
         }
-        if self.event_store.append(ev):
-            self._apply(ev)
+        self.event_store.append(ev)
+        self._apply(ev)
         return ev
 
     def _apply(self, ev: dict) -> None:
@@ -109,12 +170,18 @@ class ESLService:
     # ------------------------------------------------------------------
     # 门店 / 标签登记
     # ------------------------------------------------------------------
+    @_serialized
     def register_store(self, store_id: str, name: str = "") -> dict:
+        if store_id in self.decommissioned:
+            raise DomainError(
+                "STORE_DECOMMISSIONED",
+                f"门店 {store_id} 已清退，原门店编号不能再注册")
         if store_id in self.stores:
             return self.stores[store_id]
         self._emit(E.STORE_REGISTERED, {"store_id": store_id, "name": name})
         return self.stores[store_id]
 
+    @_serialized
     def register_label(self, label_id: str, note: str = "") -> dict:
         if label_id in self.labels:
             return self.labels[label_id]
@@ -132,10 +199,11 @@ class ESLService:
     # ------------------------------------------------------------------
     # 展签移交：挂牌 / 退回 / 调拨
     # ------------------------------------------------------------------
+    @_serialized
     def assign_label(self, label_id: str, store_id: str,
                      assignment_id: str | None = None, reported_ltime=None) -> dict:
         self._require_label(label_id)
-        self._require_store(store_id)
+        self._require_active_store(store_id)
         open_id = self.open_assignment.get(label_id)
         if open_id is not None:
             current = self.assignments[open_id]
@@ -143,11 +211,20 @@ class ESLService:
                 return current  # 幂等重放
             raise DomainError(
                 "LABEL_ALREADY_ASSIGNED",
-                f"标签 {label_id} 仍挂在 {current['store_id']}，请先退回或调拨",
+                f"标签 {label_id} 仍挂在 {self._store_display(current['store_id'])}，"
+                "请先退回或调拨",
             )
-        assignment_id = assignment_id or f"asg-{label_id}-{len(self.assignments) + 1}"
+        # 自动挂牌单号由单调递增的逻辑时钟派生：即使清退删除了旧单号，
+        # 后续也不会复用同一编号（避免把新租用误认成旧租用）。
+        assignment_id = assignment_id or f"asg-{label_id}-{self.clock.counter + 1}"
         if assignment_id in self.assignments:
-            return self.assignments[assignment_id]
+            existing = self.assignments[assignment_id]
+            if existing["store_id"] == store_id and existing["end"] is None:
+                return existing
+            raise DomainError(
+                "ASSIGNMENT_ID_REUSED",
+                f"挂牌单号 {assignment_id} 已被使用，请换一个单号",
+            )
         self._emit(
             E.LABEL_ASSIGNED,
             {"assignment_id": assignment_id, "label_id": label_id, "store_id": store_id},
@@ -155,6 +232,7 @@ class ESLService:
         )
         return self.assignments[assignment_id]
 
+    @_serialized
     def return_label(self, label_id: str, store_id: str | None = None,
                      reason: str = "returned", reported_ltime=None) -> dict:
         self._require_label(label_id)
@@ -165,7 +243,7 @@ class ESLService:
         if store_id is not None and a["store_id"] != store_id:
             raise DomainError(
                 "STORE_MISMATCH",
-                f"标签 {label_id} 挂在 {a['store_id']}，不是 {store_id}",
+                f"标签 {label_id} 挂在 {self._store_display(a['store_id'])}，不是 {store_id}",
             )
         self._emit(
             E.LABEL_RETURNED,
@@ -175,6 +253,7 @@ class ESLService:
         )
         return self.assignments[open_id]
 
+    @_serialized
     def transfer_label(self, label_id: str, to_store_id: str,
                        assignment_id: str | None = None, reported_ltime=None) -> dict:
         """调拨：退回当前门店并挂到另一家店（同一块签任一时刻只有一个挂牌点）。"""
@@ -208,11 +287,12 @@ class ESLService:
     # ------------------------------------------------------------------
     # 换价：创建改价单（门店当天可离线开单）
     # ------------------------------------------------------------------
+    @_serialized
     def create_price_change(self, change_id: str, store_id: str, label_id: str,
                             price_cents: int, change_ltime=None) -> dict:
         if change_id in self.changes:
             return self.changes[change_id]  # 幂等
-        self._require_store(store_id)
+        self._require_active_store(store_id)
         self._require_label(label_id)
         clt = _lt(change_ltime)
 
@@ -293,6 +373,7 @@ class ESLService:
     # ------------------------------------------------------------------
     # 手持机写入确认（可迟到 = 补票）
     # ------------------------------------------------------------------
+    @_serialized
     def confirm_write(self, confirmation_id: str, terminal_id: str, store_id: str,
                       label_id: str, price_cents: int, write_ltime,
                       change_id: str | None = None, change_ltime=None,
@@ -304,8 +385,18 @@ class ESLService:
         wlt = _lt(write_ltime)
         if wlt is None:
             raise DomainError("MISSING_WRITE_LTIME", "写入确认必须携带逻辑时间")
+        rec = self.decommissioned.get(store_id)
+        if rec is not None:
+            # 已受理清退：旧终端的确认一律拒绝，且**不落事件**（避免把
+            # 终端号/单据号等资料重新写回数据库）。
+            raise DomainError(
+                "STORE_FROZEN",
+                f"门店 {store_id} 已受理清退（{rec['state']}），写入确认不再受理"
+                "（如该确认早于冻结送达，请在受理清退前接收）")
+        # 未被清退的门店也必须仍登记在册（防止任意门店编号写资料）
+        self._require_store(store_id)
 
-        # 1) 解析改价单；未知改价单可凭确认中携带的信息补录（已验证的旧写入事实）
+        # 1) 解析改价单；未知改价单可凭确认中携带的信息补录
         change = self.changes.get(change_id) if change_id else None
         if change is None:
             if change_id is None or change_ltime is None:
@@ -314,9 +405,17 @@ class ESLService:
                     wlt, "UNKNOWN_CHANGE",
                     "确认引用的改价单不存在，且未携带可补录的改价单信息",
                 )
+            # 补录可能因门店清退而被拒，此时仍按拒绝留痕
             self.create_price_change(change_id, store_id, label_id, price_cents,
                                      change_ltime=change_ltime)
-            change = self.changes[change_id]
+            if change_id in self.changes:
+                change = self.changes[change_id]
+        if change is None:
+            return self._reject_confirmation(
+                confirmation_id, terminal_id, store_id, label_id, price_cents,
+                wlt, "UNKNOWN_CHANGE",
+                "改价单无法补录（门店未持有标签或无有效租用）",
+                change_id=change_id)
 
         # 2) 校验确认与改价单一致
         problem = None
@@ -422,6 +521,7 @@ class ESLService:
     # ------------------------------------------------------------------
     # 总部纠正历史展示批
     # ------------------------------------------------------------------
+    @_serialized
     def correct_interval(self, correction_id: str, interval_id: str,
                          action: str = "VOID", replacement_price_cents: int | None = None,
                          reason: str = "") -> dict:
@@ -433,6 +533,7 @@ class ESLService:
             raise DomainError("BAD_ACTION", "action 只能是 VOID 或 REPLACE")
         if action == "REPLACE" and replacement_price_cents is None:
             raise DomainError("MISSING_REPLACEMENT", "REPLACE 必须给出替代价格")
+        self._require_active_store(self.intervals[interval_id]["store_id"])
         iv = self.intervals[interval_id]
         self._emit(
             E.INTERVAL_CORRECTED,
@@ -462,11 +563,17 @@ class ESLService:
     # ------------------------------------------------------------------
     # 消费者凭据（理赔）
     # ------------------------------------------------------------------
+    @_serialized
     def file_claim(self, ticket_id: str, store_id: str, label_id: str,
                    claimed_price_cents: int, seen_ltime=None) -> dict:
         """登记消费者凭据。只有"曾实际展示且未被纠正"的价格可作为理赔依据。"""
         if ticket_id in self.claims:
             return self.claims[ticket_id]  # 幂等
+        rec = self.decommissioned.get(store_id)
+        if rec is not None:
+            raise DomainError(
+                "STORE_DECOMMISSIONED",
+                f"门店 {store_id} 已清退，不再登记该店理赔凭据")
         self._require_store(store_id)
         self._require_label(label_id)
         slt = _lt(seen_ltime)
@@ -510,11 +617,312 @@ class ESLService:
         }
 
     # ------------------------------------------------------------------
+    # 门店清退：付款登记 / 结清 / 冻结 / 完成
+    # ------------------------------------------------------------------
+    @_serialized
+    def register_payment(self, payment_id: str, store_id: str, claim_id: str,
+                         amount_cents: int) -> dict:
+        """凭有效理赔凭据登记待付款项。一个有效理赔只对应一笔付款。
+
+        付款编号可由 caller 指定（总部给出），需在该门店内唯一。
+        """
+        if not payment_id or not store_id or not claim_id:
+            raise DomainError("MISSING_FIELD", "付款编号、门店编号与凭据号必填")
+        existing = self.payments.get(payment_id)
+        if existing is not None:
+            if (self.claim_payments.get(claim_id) == payment_id
+                    and existing["store_id"] == store_id
+                    and int(existing["amount_cents"]) == int(amount_cents)):
+                return self._public_payment(existing)  # 幂等重放
+            raise DomainError(
+                "PAYMENT_ID_CONFLICT",
+                f"付款编号 {payment_id} 已被其他登记占用")
+        if claim_id in self.claim_payments:
+            raise DomainError(
+                "CLAIM_ALREADY_PAID",
+                f"理赔 {claim_id} 已登记付款 {self.claim_payments[claim_id]}，不能重复登记")
+        rec = self.decommissioned.get(store_id)
+        if rec is not None:
+            # 清退受理即冻结：冻结之后才受理的登记不接受（冻结前的已进快照）。
+            raise DomainError(
+                "STORE_FROZEN",
+                f"门店 {store_id} 已受理清退（{rec['state']}），不再登记新的待付款项")
+        self._require_store(store_id)
+        claim = self.claims.get(claim_id)
+        if claim is None:
+            raise DomainError("UNKNOWN_CLAIM", f"理赔凭据 {claim_id} 不存在")
+        if claim["status"] != CLAIM_VALID:
+            raise DomainError(
+                "CLAIM_NOT_VALID", f"理赔凭据 {claim_id} 无效，不能登记待付款项")
+        if claim["store_id"] != store_id:
+            raise DomainError(
+                "CLAIM_STORE_MISMATCH",
+                f"理赔凭据 {claim_id} 属于门店 {claim['store_id']}，不是 {store_id}")
+        if int(amount_cents) <= 0:
+            raise DomainError("BAD_AMOUNT", "金额必须为正")
+        # 付款单与原凭据的关联只保存在可清理的 claim_payments 表中，
+        # 清退完成后删除；payments 表仅有 payment_id/store_id/amount/status。
+        rec_pay = {"payment_id": payment_id, "store_id": store_id,
+                   "amount_cents": int(amount_cents), "status": PAYMENT_PENDING}
+        self.event_store.register_payment_record(rec_pay, claim_id)
+        self.claim_payments[claim_id] = payment_id
+        self.payments[payment_id] = dict(rec_pay)
+        return self._public_payment(self.payments[payment_id])
+
+    @_serialized
+    def settle_payment(self, payment_id: str) -> dict:
+        """登记结清（只改状态，不对接真实支付渠道）。"""
+        p = self.payments.get(payment_id)
+        if p is None:
+            raise DomainError("UNKNOWN_PAYMENT", f"付款 {payment_id} 不存在")
+        if p["status"] == PAYMENT_SETTLED:
+            return self._public_payment(p)  # 重复结清幂等
+        # 冻结时尚待付的记录在清退后仍保留，因此结清在清退前后都可受理；
+        # 受理顺序由命令锁串行化：冻结前受理的结清已反映在快照里。
+        self.event_store.set_payment_status(payment_id, PAYMENT_SETTLED)
+        p["status"] = PAYMENT_SETTLED
+        return self._public_payment(p)
+
+    @_serialized
+    def decommission_store(self, store_id: str) -> dict:
+        """受理门店清退：冻结 -> （当前请求内）清理 -> 完成。
+
+        返回结果前完成所有清理与验证；中断则留 FROZEN 供重启后续做。
+        `GET /api/decommissions/{store_id}` 可随时查看 FROZEN/COMPLETED。
+        """
+        rec = self.decommissioned.get(store_id)
+        if rec is not None and rec["state"] == COMPLETED:
+            return self._public_decommission(store_id)  # 幂等
+        if rec is None:
+            # 已被清退却丢失登记的数据库不视为可清退，避免把它当作新店。
+            self._require_store(store_id)
+            pending = [
+                {"payment_id": p["payment_id"], "amount_cents": p["amount_cents"]}
+                for p in self.payments.values()
+                if p["store_id"] == store_id and p["status"] == PAYMENT_PENDING
+            ]
+            started = self._now_str()
+            floor = max(self.clock.counter,
+                        max([ev["ltime"]["counter"]
+                             for ev in self.event_store.load_all()] or [0]))
+            # 冻结与待付快照在同一事务提交：随后崩溃也能恢复。
+            self.event_store.freeze_store(store_id, started, pending, floor)
+            self.decommissioned[store_id] = {
+                "store_id": store_id, "state": FROZEN,
+                "started_at": started, "finished_at": None}
+            # 清退只保留冻结时尚待付的记录（此前已结清的付款单不保留）。
+            keep = {p["payment_id"] for p in pending}
+            self.payments = {
+                pid: p for pid, p in self.payments.items()
+                if p["store_id"] != store_id or pid in keep}
+        self._complete_decommission(store_id)
+        return self._public_decommission(store_id)
+
+    def _has_store_events(self, store_id: str) -> bool:
+        return any(isinstance(ev["payload"], dict)
+                   and ev["payload"].get("store_id") == store_id
+                   for ev in self.event_store.load_all())
+
+    def _complete_decommission(self, store_id: str, force: bool = False) -> None:
+        """从冻结阶段的快照继续清理；全部验证成功后才标记 COMPLETED。
+
+        可重复执行（重启/中断后）：冻结时仍待付的付款单是唯一保留依据。
+        顺序：先清理数据库，再（在回调中）清理内存投影并验证，最后才写完成。
+        任何一步失败，投影与数据库保持可重放一致，清退停在 FROZEN。
+        """
+        rec = self.decommissioned[store_id]
+        if rec["state"] == COMPLETED and not force:
+            return
+        snapshot = self.event_store.pending_snapshot(store_id)
+        expected_ids = [p["payment_id"] for p in snapshot]
+
+        expected = []
+        for exp in snapshot:
+            got = self.payments.get(exp["payment_id"])
+            if got is None:
+                raise DomainError("PAYMENT_SNAPSHOT_LOST",
+                                  f"待付记录丢失: {exp['payment_id']}")
+            expected.append({"payment_id": exp["payment_id"],
+                             "amount_cents": int(exp["amount_cents"])})
+        stale = [p["payment_id"] for p in self.payments.values()
+                 if p["store_id"] == store_id and p["payment_id"] not in expected_ids]
+        if stale:
+            raise DomainError("PAYMENT_SNAPSHOT_MISMATCH",
+                              "冻结后出现未经快照的付款: " + ",".join(sorted(stale)))
+
+        other_names = [s.get("name", "") for s in self.stores.values()
+                       if s["store_id"] != store_id and s.get("name")]
+
+        def finish_projection():
+            self._purge_projection(store_id)
+            self._verify_purged(store_id, expected_ids)
+
+        try:
+            self.event_store.purge_store(
+                store_id, other_names, expected, self._now_str(),
+                finish_projection, fail_hook=self._purge_fail_hook,
+                already_completed=(rec["state"] == COMPLETED))
+            self.decommissioned[store_id]["state"] = COMPLETED
+            if rec.get("finished_at") is None:
+                self.decommissioned[store_id]["finished_at"] = self._now_str()
+        except Exception:
+            # 失败时不报告完成；以数据库为准重建投影，避免继续从内存
+            # 提供数据库已删除的资料（或反之）。残留的 FROZEN 登记保证
+            # 重启后从当前阶段继续，而不是重新冻结丢失快照。
+            self._reload_from_store()
+            raise
+
+    def _purge_projection(self, store_id: str) -> None:
+        self.stores.pop(store_id, None)
+        for cid in [c["change_id"] for c in self.changes.values()
+                    if c["store_id"] == store_id]:
+            self.changes.pop(cid, None)
+        for cid in [c["confirmation_id"] for c in self.confirmations.values()
+                    if c["store_id"] == store_id]:
+            self.confirmations.pop(cid, None)
+        for cid in [c["confirmation_id"] for c in self.rejected_confirmations.values()
+                    if c["store_id"] == store_id]:
+            self.rejected_confirmations.pop(cid, None)
+        for iv_id in [i["interval_id"] for i in self.intervals.values()
+                      if i["store_id"] == store_id]:
+            iv = self.intervals.pop(iv_id, None)
+            if iv is not None:
+                lst = self.intervals_by_assignment.get(iv["assignment_id"], [])
+                if iv in lst:
+                    lst.remove(iv)
+        for cid in [c["correction_id"] for c in self.corrections.values()
+                    if c["store_id"] == store_id]:
+            self.corrections.pop(cid, None)
+        for tid in [t["ticket_id"] for t in self.claims.values()
+                    if t["store_id"] == store_id]:
+            self.claims.pop(tid, None)
+        removed = [aid for aid, a in self.assignments.items()
+                   if a["store_id"] == store_id]
+        for aid in removed:
+            self.assignments.pop(aid, None)
+            self.intervals_by_assignment.pop(aid, None)
+        # 任何指向已删租用的挂牌索引都必须释放（含中断后重放的残留）
+        for label_id, aid in list(self.open_assignment.items()):
+            if aid not in self.assignments:
+                self.open_assignment.pop(label_id, None)
+        # 凭据-付款关联在清退后不保留
+        for claim_id, link in list(self.claim_payments.items()):
+            link_store = (link["store_id"] if isinstance(link, dict)
+                          else self.payments.get(link, {}).get("store_id"))
+            if link_store == store_id:
+                self.claim_payments.pop(claim_id, None)
+
+    def _verify_purged(self, store_id: str, expected_ids: list) -> None:
+        """完成标记前校验内存投影中已无该店资料。不合格则抛异常保持 FROZEN。"""
+        if store_id in self.stores:
+            raise DomainError("PURGE_INCOMPLETE", "门店资料未清除")
+        for coll in (self.changes, self.confirmations, self.rejected_confirmations,
+                     self.intervals, self.corrections, self.claims,
+                     self.assignments):
+            for rec in coll.values():
+                if rec.get("store_id") == store_id:
+                    raise DomainError("PURGE_INCOMPLETE", "该店记录仍在投影中")
+        for claim_id, pid in self.claim_payments.items():
+            if pid in expected_ids:
+                raise DomainError("PURGE_INCOMPLETE", "凭据关联未清除")
+        for label_id, aid in list(self.open_assignment.items()):
+            if aid not in self.assignments:
+                raise DomainError("PURGE_INCOMPLETE", f"标签 {label_id} 悬挂挂牌")
+        if self.decommissioned.get(store_id) is None:
+            raise DomainError("PURGE_INCOMPLETE", "清退登记丢失")
+        for pid in expected_ids:
+            got = self.payments.get(pid)
+            if got is None or int(got["amount_cents"]) <= 0:
+                raise DomainError("PAYMENT_SNAPSHOT_LOST",
+                                  f"待付记录丢失: {pid}")
+
+    def _purge_fail_hook(self, stage: str) -> None:
+        """测试/演练用的中断点：在完成标记前后抛异常，验证可恢复。
+
+        只在显式设置 ``svc._test_fail_at`` 时生效，生产路径不会触发。
+        """
+        hook = getattr(self, "_test_fail_at", None)
+        if hook and hook == stage:
+            raise RuntimeError(f"模拟清退中断: {stage}")
+
+    @_serialized
+    def get_decommission(self, store_id: str) -> dict:
+        return self._public_decommission(store_id)
+
+    @_serialized
+    def new_payment_id(self) -> str:
+        """未指定付款编号时，由总部生成一个不重复的付款编号。"""
+        while True:
+            pid = f"PAY-{self.node_id}-{self.clock.tick().counter:06d}"
+            if pid not in self.payments:
+                return pid
+
+    @_serialized
+    def list_payments(self, store_id: str | None = None) -> list:
+        """付款列表；清退完成后按门店编号只能看到保留的付款单。"""
+        if store_id is not None:
+            rec = self.decommissioned.get(store_id)
+            if rec is None and store_id not in self.stores:
+                raise DomainError("UNKNOWN_STORE", f"门店 {store_id} 不存在")
+        return [self._public_payment(p) for p in
+                sorted(self.payments.values(), key=lambda p: p["payment_id"])
+                if store_id is None or p["store_id"] == store_id]
+
+    @_serialized
+    def get_store(self, store_id: str) -> dict:
+        """门店查询：清退后只返回清退结果与保留付款，不再含门店资料。"""
+        if store_id in self.stores:
+            return dict(self.stores[store_id])
+        if store_id in self.decommissioned:
+            return self._public_decommission(store_id)
+        raise DomainError("UNKNOWN_STORE", f"门店 {store_id} 不存在")
+
+    @_serialized
+    def payment_for_claim(self, claim_id: str) -> dict:
+        """按原凭据号查付款（仅清退完成前可用；清退后关联已删除）。"""
+        if claim_id not in self.claim_payments:
+            raise DomainError("UNKNOWN_PAYMENT",
+                              f"理赔 {claim_id} 没有可用付款关联")
+        return self.get_payment(self.claim_payments[claim_id])
+
+    @_serialized
+    def get_payment(self, payment_id: str) -> dict:
+        if payment_id not in self.payments:
+            raise DomainError("UNKNOWN_PAYMENT", f"付款 {payment_id} 不存在")
+        return self._public_payment(self.payments[payment_id])
+
+    def _public_payment(self, p: dict) -> dict:
+        return {"payment_id": p["payment_id"], "store_id": p["store_id"],
+                "amount_cents": p["amount_cents"], "status": p["status"]}
+
+    def _public_decommission(self, store_id: str) -> dict:
+        rec = self.decommissioned.get(store_id)
+        if rec is None:
+            raise DomainError("UNKNOWN_DECOMMISSION",
+                              f"门店 {store_id} 没有清退登记")
+        return {
+            "store_id": store_id,
+            "state": rec["state"],
+            "started_at": rec["started_at"],
+            "finished_at": rec["finished_at"],
+            "payments": [self._public_payment(p) for p in
+                         sorted(self.payments.values(),
+                                key=lambda p: p["payment_id"])
+                         if p["store_id"] == store_id],
+        }
+
+    @staticmethod
+    def _now_str() -> str:
+        import datetime
+        return datetime.datetime.now(datetime.timezone.utc).isoformat(
+            timespec="seconds")
+
+    # ------------------------------------------------------------------
     # 查询
     # ------------------------------------------------------------------
+    @_serialized
     def get_current(self, label_id: str, store_id: str | None = None) -> dict:
-        """当前在架价：已确认价（CONFIRMED）与待发送改价单（PENDING）分列，
-        即使数值相同也可区分。"""
+        """当前在架价：已确认价（CONFIRMED）与待发送改价单（PENDING）分列。"""
         self._require_label(label_id)
         open_id = self.open_assignment.get(label_id)
         if open_id is None:
@@ -523,7 +931,8 @@ class ESLService:
         if store_id is not None and a["store_id"] != store_id:
             raise DomainError(
                 "LABEL_NOT_AT_STORE",
-                f"标签 {label_id} 当前不在 {store_id}（在 {a['store_id']}）",
+                f"标签 {label_id} 当前不在 {store_id}"
+                f"（在 {self._store_display(a['store_id'])}）",
             )
         lst = self.intervals_by_assignment.get(open_id, [])
         confirmed = None
@@ -551,6 +960,7 @@ class ESLService:
             "pending": pending,
         }
 
+    @_serialized
     def get_history(self, label_id: str, store_id: str | None = None) -> dict:
         """已核对的历史显示区间（只含实际展示过的价格）。"""
         self._require_label(label_id)
@@ -566,10 +976,11 @@ class ESLService:
                                 x["interval_id"]))
         return {"label_id": label_id, "intervals": out}
 
+    @_serialized
     def get_claim_basis(self, label_id: str, store_id: str) -> dict:
         """消费者理赔依据：曾实际展示且未被纠正的价格区间。"""
         self._require_label(label_id)
-        self._require_store(store_id)
+        self._require_active_store(store_id)
         basis = [
             self._public_interval(iv)
             for iv in self.intervals.values()
@@ -580,17 +991,18 @@ class ESLService:
                                   x["interval_id"]))
         return {"label_id": label_id, "store_id": store_id, "basis": basis}
 
+    @_serialized
     def get_claim(self, ticket_id: str) -> dict:
         if ticket_id not in self.claims:
             raise DomainError("UNKNOWN_TICKET", f"凭据 {ticket_id} 不存在")
         claim = dict(self.claims[ticket_id])
-        # 附注：依据区间当前是否已被纠正（理赔按登记时判定，纠正不回溯）
         claim["basis_currently_corrected"] = any(
             self.intervals[i]["corrected"]
             for i in claim["basis_interval_ids"] if i in self.intervals
         )
         return claim
 
+    @_serialized
     def list_changes(self, label_id: str) -> list:
         self._require_label(label_id)
         out = [self._public_change(c) for c in self.changes.values()
@@ -598,6 +1010,7 @@ class ESLService:
         out.sort(key=lambda c: c["change_id"])
         return out
 
+    @_serialized
     def snapshot(self) -> dict:
         return {
             "stores": sorted(self.stores.values(), key=lambda s: s["store_id"]),
@@ -620,6 +1033,18 @@ class ESLService:
             "corrections": sorted(self.corrections.values(),
                                   key=lambda c: c["correction_id"]),
             "claims": [self.get_claim(t) for t in sorted(self.claims)],
+            "payments": [self._public_payment(p) for p in
+                         sorted(self.payments.values(),
+                                key=lambda p: p["payment_id"])],
+            "decommissioned": [
+                {"store_id": sid, "state": rec["state"],
+                 "started_at": rec["started_at"],
+                 "finished_at": rec["finished_at"],
+                 "payments": [self._public_payment(p) for p in
+                              sorted(self.payments.values(),
+                                     key=lambda p: p["payment_id"])
+                              if p["store_id"] == sid]}
+                for sid, rec in sorted(self.decommissioned.items())],
             "clock": {"counter": self.clock.counter, "node": self.clock.node},
         }
 
@@ -691,6 +1116,20 @@ class ESLService:
     def _require_store(self, store_id):
         if store_id not in self.stores:
             raise DomainError("UNKNOWN_STORE", f"门店 {store_id} 不存在")
+
+    def _require_active_store(self, store_id):
+        rec = self.decommissioned.get(store_id)
+        if rec is not None:
+            raise DomainError(
+                "STORE_DECOMMISSIONED",
+                f"门店 {store_id} 已清退（{rec['state']}），不能继续在该店操作")
+        self._require_store(store_id)
+
+    def _store_display(self, store_id):
+        s = self.stores.get(store_id)
+        if s and s.get("name"):
+            return s["name"]
+        return store_id
 
     def _require_label(self, label_id):
         if label_id not in self.labels:

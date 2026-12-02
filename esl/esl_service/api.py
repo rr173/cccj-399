@@ -16,6 +16,15 @@
   GET  /api/labels/{id}/changes            全部改价单（含 REJECTED）
   GET  /api/labels/{id}/claim-basis?store_id= 理赔依据
   GET  /api/claims/{ticket_id}             查询消费者凭据（重启后仍可查）
+  POST /api/payments                       凭有效理赔登记待付款项
+                                           {payment_id?, store_id, claim_id, amount|amount_cents}
+  GET  /api/payments?store_id=             列出付款（清退后仍可查）
+  GET  /api/claims/payment?claim_id=       按原凭据查付款（清退前有效）
+  GET  /api/payments/{payment_id}          查询付款（清退后仍可查）
+  POST /api/payments/{payment_id}/settle   登记结清（只改状态）
+  POST /api/decommissions                  受理门店清退 {store_id}（冻结 -> 清理 -> 完成）
+  GET  /api/decommissions/{store_id}       查询清退结果与保留的付款单
+                                           （别名：GET /api/stores/{id}/decommission）
   GET  /api/events                         事件日志
   GET  /api/state                          全量投影快照
   POST /api/admin/reset                    清空（仅演示用）
@@ -114,6 +123,26 @@ class Api:
                 _price_cents(body, "claimed_price", "claimed_price_cents"),
                 seen_ltime=body.get("seen_ltime"),
             )
+        if path == "/api/payments":
+            payment_id = body.get("payment_id")
+            if not payment_id:
+                # 总部给出付款编号：先由时钟取一个确定性前缀，再落库防冲突。
+                payment_id = s.new_payment_id()
+            return s.register_payment(
+                payment_id, _req(body, "store_id"),
+                _req(body, "claim_id") if body.get("claim_id") else
+                _req(body, "ticket_id"),
+                _price_cents(body, "amount", "amount_cents"))
+        m = re.fullmatch(r"/api/payments/([^/]+)/settle", path)
+        if m:
+            return s.settle_payment(m.group(1))
+        if path == "/api/decommissions":
+            return s.decommission_store(_req(body, "store_id"))
+        if path == "/api/stores/decommission":
+            return s.decommission_store(_req(body, "store_id"))
+        m = re.fullmatch(r"/api/stores/([^/]+)/decommission", path)
+        if m:
+            return s.decommission_store(m.group(1))
         if path == "/api/admin/reset":
             s.event_store.reset()
             fresh = type(s)(s.event_store, node_id=s.node_id)
@@ -123,6 +152,7 @@ class Api:
 
     # ---------------- 查询 ----------------
     def get(self, path: str, query: dict):
+        # 领域服务自身也串行化命令；这里的锁额外保证 reset 期间不换服务实例。
         with self.lock:
             return self._get(path, query)
 
@@ -141,9 +171,29 @@ class Api:
             if not store_id:
                 raise DomainError("MISSING_STORE", "claim-basis 需要 store_id 参数")
             return s.get_claim_basis(label_id, store_id)
+        if path == "/api/claims/payment":
+            claim_id = query.get("claim_id", [None])[0]
+            if not claim_id:
+                raise DomainError("MISSING_FIELD", "缺少 claim_id 参数")
+            return s.payment_for_claim(claim_id)
         m = re.fullmatch(r"/api/claims/([^/]+)", path)
         if m:
             return s.get_claim(m.group(1))
+        if path == "/api/payments":
+            sid = query.get("store_id", [None])[0]
+            return {"payments": s.list_payments(sid)}
+        m = re.fullmatch(r"/api/payments/([^/]+)", path)
+        if m:
+            return s.get_payment(m.group(1))
+        m = re.fullmatch(r"/api/decommissions/([^/]+)", path)
+        if m:
+            return s.get_decommission(m.group(1))
+        m = re.fullmatch(r"/api/stores/([^/]+)/decommission", path)
+        if m:
+            return s.get_decommission(m.group(1))
+        m = re.fullmatch(r"/api/stores/([^/]+)", path)
+        if m:
+            return s.get_store(m.group(1))
         if path == "/api/events":
             return {"events": s.event_store.load_all()}
         if path == "/api/state":
@@ -205,7 +255,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send_json(200, _jsonable(result))
             raise DomainError("METHOD_NOT_ALLOWED", method)
         except DomainError as e:
-            code = 404 if e.code in ("NOT_FOUND", "UNKNOWN_TICKET") else 409
+            code = 404 if e.code in ("NOT_FOUND", "UNKNOWN_TICKET",
+                                     "UNKNOWN_CLAIM", "UNKNOWN_PAYMENT",
+                                     "UNKNOWN_DECOMMISSION") else 409
             self._send_json(code, {"error": e.code, "message": e.message})
         except Exception as e:  # noqa: BLE001 - 兜底，返回 500 而不中断服务
             self._send_json(500, {"error": "INTERNAL", "message": str(e)})
