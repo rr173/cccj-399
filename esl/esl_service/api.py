@@ -25,6 +25,16 @@
   POST /api/decommissions                  受理门店清退 {store_id}（冻结 -> 清理 -> 完成）
   GET  /api/decommissions/{store_id}       查询清退结果与保留的付款单
                                            （别名：GET /api/stores/{id}/decommission）
+  POST /api/stores/{id}/min-available     设置门店最少可用价签数 {min_available}（默认 0）
+  GET  /api/stores/{id}/availability      门店可用数量与检修明细
+  GET  /api/availability                   全部门店的可用数量/下限
+  POST /api/permits                        签发检修许可 {permit_id?, label_id, terminal_id?}
+  POST /api/permits/{id}/revoke           总部请求撤销未开工许可 {revoke_id?}
+  GET  /api/permits?label_id=&store_id=&status=  检修许可列表
+  GET  /api/permits/{id}                   检修许可详情（含各次回报）
+  GET  /api/labels/{id}/permits            某物理签的全部检修许可
+  GET  /api/terminal/{tid}/sync           维修终端拉取许可与撤销请求
+  POST /api/terminal/{tid}/reports        终端回报（单条或 {reports:[...]}）
   GET  /api/events                         事件日志
   GET  /api/state                          全量投影快照
   POST /api/admin/reset                    清空（仅演示用）
@@ -53,6 +63,27 @@ def _price_cents(body: dict, *names) -> int:
         if not name.endswith("_cents") and name in body and body[name] is not None:
             return yuan_to_cents(body[name])
     raise DomainError("MISSING_PRICE", f"缺少价格字段（{'/'.join(names)}）")
+
+
+def _floor_value(body: dict) -> int:
+    """解析最少可用价签数：接受整数、整数值浮点或数字字符串。"""
+    value = body.get("min_available")
+    if value is None:
+        raise DomainError("MISSING_FIELD", "缺少字段 min_available")
+    if isinstance(value, bool):
+        raise DomainError("BAD_FLOOR", "min_available 必须是非负整数")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, str):
+        try:
+            f = float(value)
+        except ValueError:
+            raise DomainError("BAD_FLOOR", f"非法下限值: {value!r}")
+        if f.is_integer():
+            return int(f)
+    raise DomainError("BAD_FLOOR", "min_available 必须是非负整数")
 
 
 class Api:
@@ -143,6 +174,25 @@ class Api:
         m = re.fullmatch(r"/api/stores/([^/]+)/decommission", path)
         if m:
             return s.decommission_store(m.group(1))
+        m = re.fullmatch(r"/api/stores/([^/]+)/min-available", path)
+        if m:
+            return s.set_min_available(m.group(1), _floor_value(body))
+        if path == "/api/permits":
+            return s.issue_permit(
+                _req(body, "label_id"),
+                permit_id=body.get("permit_id"),
+                terminal_id=body.get("terminal_id"),
+            )
+        m = re.fullmatch(r"/api/permits/([^/]+)/revoke", path)
+        if m:
+            return s.request_permit_revoke(m.group(1),
+                                           revoke_id=body.get("revoke_id"))
+        m = re.fullmatch(r"/api/terminal/([^/]+)/reports", path)
+        if m:
+            reports = body.get("reports")
+            if reports is None:
+                reports = [body]  # 单条回报
+            return s.receive_terminal_reports(m.group(1), reports)
         if path == "/api/admin/reset":
             s.event_store.reset()
             fresh = type(s)(s.event_store, node_id=s.node_id)
@@ -159,7 +209,9 @@ class Api:
     def _get(self, path: str, query: dict):
         s = self.service
         store_id = query.get("store_id", [None])[0]
-        m = re.fullmatch(r"/api/labels/([^/]+)/(current|history|changes|claim-basis)", path)
+        m = re.fullmatch(
+            r"/api/labels/([^/]+)/(current|history|changes|claim-basis|permits)",
+            path)
         if m:
             label_id, what = m.group(1), m.group(2)
             if what == "current":
@@ -168,9 +220,28 @@ class Api:
                 return s.get_history(label_id, store_id=store_id)
             if what == "changes":
                 return {"label_id": label_id, "changes": s.list_changes(label_id)}
+            if what == "permits":
+                return {"label_id": label_id, "permits": s.list_label_permits(label_id)}
             if not store_id:
                 raise DomainError("MISSING_STORE", "claim-basis 需要 store_id 参数")
             return s.get_claim_basis(label_id, store_id)
+        if path == "/api/availability":
+            return {"stores": s.list_availability()}
+        m = re.fullmatch(r"/api/stores/([^/]+)/availability", path)
+        if m:
+            return s.get_store_availability(m.group(1))
+        if path == "/api/permits":
+            return {"permits": s.list_permits(
+                label_id=query.get("label_id", [None])[0],
+                store_id=store_id,
+                status=query.get("status", [None])[0],
+                terminal_id=query.get("terminal_id", [None])[0])}
+        m = re.fullmatch(r"/api/permits/([^/]+)", path)
+        if m:
+            return s.get_permit(m.group(1))
+        m = re.fullmatch(r"/api/terminal/([^/]+)/sync", path)
+        if m:
+            return s.terminal_sync(m.group(1))
         if path == "/api/claims/payment":
             claim_id = query.get("claim_id", [None])[0]
             if not claim_id:
@@ -257,7 +328,7 @@ class Handler(BaseHTTPRequestHandler):
         except DomainError as e:
             code = 404 if e.code in ("NOT_FOUND", "UNKNOWN_TICKET",
                                      "UNKNOWN_CLAIM", "UNKNOWN_PAYMENT",
-                                     "UNKNOWN_DECOMMISSION") else 409
+                                     "UNKNOWN_DECOMMISSION", "UNKNOWN_PERMIT") else 409
             self._send_json(code, {"error": e.code, "message": e.message})
         except Exception as e:  # noqa: BLE001 - 兜底，返回 500 而不中断服务
             self._send_json(500, {"error": "INTERNAL", "message": str(e)})

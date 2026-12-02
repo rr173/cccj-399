@@ -37,6 +37,31 @@ REJECTED = "REJECTED"
 CLAIM_VALID = "VALID"
 CLAIM_INVALID = "INVALID"
 
+# ---- 检修许可状态机 ----
+# ISSUED             许可已签发（可用性已扣除），终端尚未回报开工
+# REVOKE_REQUESTED   总部已请求撤销、等待终端裁定（可用性仍扣除）
+# STARTED            终端已实际开工（开工回报已被总部收到，或撤销被终端拒绝）
+# COMPLETED          收到实际完工回报 -> 许可解除，可用性恢复（终态）
+# REVOKED            收到终端确认作废且无法再开工 -> 许可解除，可用性恢复（终态）
+PERMIT_ISSUED = "ISSUED"
+PERMIT_REVOKE_REQUESTED = "REVOKE_REQUESTED"
+PERMIT_STARTED = "STARTED"
+PERMIT_COMPLETED = "COMPLETED"
+PERMIT_REVOKED = "REVOKED"
+
+PERMIT_RESOLVED = {PERMIT_COMPLETED, PERMIT_REVOKED}
+
+# 本次只考虑总部与一个维修终端；未显式指定终端时使用该固定终端号。
+DEFAULT_MAINT_TERMINAL = "TERM-MAINT-1"
+
+# 终端回报类型 -> 事件类型
+PERMIT_REPORT_EVENTS = {
+    "START": E.PERMIT_START_REPORTED,
+    "COMPLETE": E.PERMIT_COMPLETE_REPORTED,
+    "REVOKE_ACK": E.PERMIT_REVOKE_CONFIRMED,
+    "REVOKE_DENIED": E.PERMIT_REVOKE_DENIED,
+}
+
 
 class DomainError(Exception):
     """业务校验失败。code 供 API 层映射 HTTP 状态码。"""
@@ -98,6 +123,11 @@ class ESLService:
         self.decommissioned: dict = {}       # store_id -> {store_id,state,...}
         self.payments: dict = {}             # payment_id -> {payment_id,store_id,amount_cents,status}
         self.claim_payments: dict = {}       # claim_id -> payment_id（清退后删除）
+        # ---- 检修许可 / 门店下限（全部由事件重放得到）----
+        self.floors: dict = {}               # store_id -> 最少可用价签数（缺省 0）
+        self.permits: dict = {}              # permit_id -> 许可投影
+        self.open_permit_by_label: dict = {}  # label_id -> 未解除 permit_id
+        self.permit_messages: dict = {}      # 终端回报 message_id -> {permit_id,kind}（重送去重）
         # 重启：先载入清退登记（决定冻结/不可再注册），再重放事件日志
         self._reload_from_store()
         # 中断恢复：FROZEN 的清退从冻结阶段继续完成。
@@ -129,6 +159,10 @@ class ESLService:
         self.intervals_by_assignment.clear()
         self.corrections.clear()
         self.claims.clear()
+        self.floors.clear()
+        self.permits.clear()
+        self.open_permit_by_label.clear()
+        self.permit_messages.clear()
         self.decommissioned = self.event_store.decommission_records()
         self.payments = {p["payment_id"]: p
                          for p in self.event_store.list_payments()}
@@ -245,6 +279,8 @@ class ESLService:
                 "STORE_MISMATCH",
                 f"标签 {label_id} 挂在 {self._store_display(a['store_id'])}，不是 {store_id}",
             )
+        # 下限预检：必须在发出任何事件之前完成，拒绝则不留变更。
+        self._check_removal_floor(a)
         self._emit(
             E.LABEL_RETURNED,
             {"assignment_id": open_id, "label_id": label_id,
@@ -256,10 +292,67 @@ class ESLService:
     @_serialized
     def transfer_label(self, label_id: str, to_store_id: str,
                        assignment_id: str | None = None, reported_ltime=None) -> dict:
-        """调拨：退回当前门店并挂到另一家店（同一块签任一时刻只有一个挂牌点）。"""
+        """调拨：退回当前门店并挂到另一家店（同一块签任一时刻只有一个挂牌点）。
+
+        整个调拨在发出第一个事件前完成全部校验（含源店下限与新单号冲突），
+        因此被拒绝的调拨不会留下"已退回未挂牌"的部分变更。
+        带未解除检修许可的签随物理签走：源店移除不改变其可用数（本就不计），
+        目标店挂牌后仍不可用；目标店挂牌只会增加/不变可用数，不可能跌破下限。
+        """
+        self._require_label(label_id)
+        self._require_active_store(to_store_id)
+        open_id = self.open_assignment.get(label_id)
+        if open_id is None:
+            raise DomainError("LABEL_NOT_ASSIGNED", f"标签 {label_id} 当前未挂牌")
+        a = self.assignments[open_id]
+        # 新挂牌单号必须在"退回之后"仍可用：这里在发出任何事件前按最终状态
+        # 严格预检（含调用方把源租用单号当新单号、或与其它租用撞号），
+        # 保证 assign 阶段不会再因单号冲突失败而留下已退回的部分变更。
+        if assignment_id is not None and assignment_id in self.assignments:
+            raise DomainError(
+                "ASSIGNMENT_ID_REUSED",
+                f"挂牌单号 {assignment_id} 已被使用，请换一个单号",
+            )
+        self._check_removal_floor(a)
         self.return_label(label_id, reason="transferred", reported_ltime=reported_ltime)
         return self.assign_label(label_id, to_store_id, assignment_id=assignment_id,
                                  reported_ltime=reported_ltime)
+
+    def _check_removal_floor(self, assignment: dict) -> None:
+        """退回/调出标签对源店可用数量的下限校验。
+
+        可用 = 在架且没有未解除检修许可。带未解除许可的签签发时已扣除，
+        移除它不改变可用数；普通可用签被移除会使可用数减一，减后仍须 >= 下限。
+        """
+        label_id = assignment["label_id"]
+        store_id = assignment["store_id"]
+        pid = self.open_permit_by_label.get(label_id)
+        p = self.permits.get(pid) if pid else None
+        if p is not None and p["status"] not in PERMIT_RESOLVED:
+            return
+        available = len(self._available_label_ids(store_id))
+        floor = self.floors.get(store_id, 0)
+        if available - 1 < floor:
+            raise DomainError(
+                "FLOOR_BREACH",
+                f"门店 {self._store_display(store_id)} 的最少可用价签下限为 {floor}，"
+                f"退回/调出标签 {label_id} 后可用数为 {available - 1}，将跌破下限；"
+                "操作已拒绝且未留下任何变更",
+            )
+
+    def _available_label_ids(self, store_id: str) -> list:
+        """某店当前"可用"的在架标签：已挂牌且无未解除检修许可。"""
+        out = []
+        for label_id, aid in self.open_assignment.items():
+            a = self.assignments.get(aid)
+            if a is None or a["store_id"] != store_id:
+                continue
+            pid = self.open_permit_by_label.get(label_id)
+            p = self.permits.get(pid) if pid else None
+            if p is not None and p["status"] not in PERMIT_RESOLVED:
+                continue  # 有未解除许可：不可用
+            out.append(label_id)
+        return sorted(out)
 
     def _on_LabelAssigned(self, ev):
         p = ev["payload"]
@@ -719,7 +812,9 @@ class ESLService:
         return self._public_decommission(store_id)
 
     def _has_store_events(self, store_id: str) -> bool:
+        # 检修许可事件按新约定在清退后保留（物理签事实），不属于"残留的本店资料"。
         return any(isinstance(ev["payload"], dict)
+                   and ev["type"] not in E.PERMIT_EVENT_TYPES
                    and ev["payload"].get("store_id") == store_id
                    for ev in self.event_store.load_all())
 
@@ -774,6 +869,8 @@ class ESLService:
 
     def _purge_projection(self, store_id: str) -> None:
         self.stores.pop(store_id, None)
+        # 门店下限是门店资料，随清退清除；检修许可属于物理签事实，保留。
+        self.floors.pop(store_id, None)
         for cid in [c["change_id"] for c in self.changes.values()
                     if c["store_id"] == store_id]:
             self.changes.pop(cid, None)
@@ -816,6 +913,8 @@ class ESLService:
         """完成标记前校验内存投影中已无该店资料。不合格则抛异常保持 FROZEN。"""
         if store_id in self.stores:
             raise DomainError("PURGE_INCOMPLETE", "门店资料未清除")
+        if store_id in self.floors:
+            raise DomainError("PURGE_INCOMPLETE", "门店最少可用下限未清除")
         for coll in (self.changes, self.confirmations, self.rejected_confirmations,
                      self.intervals, self.corrections, self.claims,
                      self.assignments):
@@ -872,7 +971,13 @@ class ESLService:
     def get_store(self, store_id: str) -> dict:
         """门店查询：清退后只返回清退结果与保留付款，不再含门店资料。"""
         if store_id in self.stores:
-            return dict(self.stores[store_id])
+            out = dict(self.stores[store_id])
+            out["min_available"] = self.floors.get(store_id, 0)
+            avail = self._availability_public(store_id)
+            out["available_count"] = avail["available_count"]
+            out["on_shelf_count"] = avail["on_shelf_count"]
+            out["maintenance_count"] = avail["maintenance_count"]
+            return out
         if store_id in self.decommissioned:
             return self._public_decommission(store_id)
         raise DomainError("UNKNOWN_STORE", f"门店 {store_id} 不存在")
@@ -918,6 +1023,421 @@ class ESLService:
             timespec="seconds")
 
     # ------------------------------------------------------------------
+    # 检修许可：门店下限 / 签发 / 撤销 / 终端离线回报
+    # ------------------------------------------------------------------
+    @_serialized
+    def set_min_available(self, store_id: str, min_available: int) -> dict:
+        """总部按店设置最少可用价签数（默认 0）。
+
+        设置本身也不能让门店跌破下限：新下限不得高于当前可用数，否则拒绝
+        且不落任何事件（原下限保持不变）。
+        """
+        self._require_active_store(store_id)
+        if isinstance(min_available, bool) or not isinstance(min_available, int):
+            raise DomainError("BAD_FLOOR", "最少可用价签数必须是非负整数")
+        if min_available < 0:
+            raise DomainError("BAD_FLOOR", "最少可用价签数不能为负")
+        available = len(self._available_label_ids(store_id))
+        if min_available > available:
+            raise DomainError(
+                "FLOOR_EXCEEDS_AVAILABLE",
+                f"门店 {self._store_display(store_id)} 当前可用 {available} 块价签，"
+                f"不能把最少可用数设为 {min_available}（设置后即跌破下限）；未做变更",
+            )
+        self._emit(E.MIN_AVAILABLE_SET,
+                   {"store_id": store_id, "min_available": min_available})
+        return self.get_store_availability(store_id)
+
+    @_serialized
+    def get_store_availability(self, store_id: str) -> dict:
+        """门店当前可用数量与检修明细。仅对仍营业（未清退）的门店开放。"""
+        self._require_active_store(store_id)
+        return self._availability_public(store_id)
+
+    @_serialized
+    def list_availability(self) -> list:
+        return [self._availability_public(sid)
+                for sid in sorted(self.stores)]
+
+    def _availability_public(self, store_id: str) -> dict:
+        on_shelf, available, maintenance = self._availability_parts(store_id)
+        floor = self.floors.get(store_id, 0)
+        return {
+            "store_id": store_id,
+            "min_available": floor,
+            "on_shelf_count": len(on_shelf),
+            "available_count": len(available),
+            "maintenance_count": len(maintenance),
+            "available_labels": available,
+            "maintenance_labels": maintenance,
+            "floor_satisfied": len(available) >= floor,
+        }
+
+    def _availability_parts(self, store_id: str):
+        """返回 (在架标签, 可用标签, 检修中标签明细)。可用 = 在架且无未解除许可。"""
+        on_shelf, available, maintenance = [], [], []
+        for label_id, aid in self.open_assignment.items():
+            a = self.assignments.get(aid)
+            if a is None or a["store_id"] != store_id:
+                continue
+            on_shelf.append(label_id)
+            pid = self.open_permit_by_label.get(label_id)
+            p = self.permits.get(pid) if pid else None
+            if p is not None and p["status"] not in PERMIT_RESOLVED:
+                maintenance.append({
+                    "label_id": label_id,
+                    "permit_id": p["permit_id"],
+                    "status": p["status"],
+                    "terminal_id": p["terminal_id"],
+                })
+            else:
+                available.append(label_id)
+        return sorted(on_shelf), sorted(available), sorted(
+            maintenance, key=lambda m: m["permit_id"])
+
+    @_serialized
+    def issue_permit(self, label_id: str, permit_id: str | None = None,
+                     terminal_id: str | None = None) -> dict:
+        """对一块**在架**物理签签发检修许可（申请编号即 permit_id）。
+
+        - 同一申请编号重送只返回原许可（幂等，不重复扣减）；
+        - 同一物理签同时只能有一个未解除许可；
+        - 签发即刻把该签从可用中扣除（无需等终端开工回报）；
+        - 扣除后门店可用数不得低于其下限，否则拒绝且不产生任何事件。
+        """
+        terminal_id = terminal_id or DEFAULT_MAINT_TERMINAL
+        if permit_id is not None and permit_id in self.permits:
+            existing = self.permits[permit_id]
+            if existing["label_id"] != label_id:
+                raise DomainError(
+                    "PERMIT_ID_CONFLICT",
+                    f"申请编号 {permit_id} 已用于标签 {existing['label_id']}，"
+                    f"不能再用于 {label_id}")
+            return self._public_permit(existing)
+        self._require_label(label_id)
+        open_id = self.open_assignment.get(label_id)
+        if open_id is None:
+            raise DomainError(
+                "LABEL_NOT_ASSIGNED",
+                f"标签 {label_id} 当前不在架（未挂牌），只能对在架签签发检修许可")
+        store_id = self.assignments[open_id]["store_id"]
+        self._require_active_store(store_id)
+        old_pid = self.open_permit_by_label.get(label_id)
+        if old_pid is not None:
+            old = self.permits.get(old_pid)
+            if old is not None and old["status"] not in PERMIT_RESOLVED:
+                raise DomainError(
+                    "PERMIT_ALREADY_OPEN",
+                    f"标签 {label_id} 已有未解除检修许可 {old_pid}"
+                    f"（状态 {old['status']}）；同一物理签同时只能有一个未解除许可")
+        floor = self.floors.get(store_id, 0)
+        available = self._available_label_ids(store_id)  # 目标签无未解除许可，在其中
+        if len(available) - 1 < floor:
+            raise DomainError(
+                "FLOOR_BREACH",
+                f"门店 {self._store_display(store_id)} 最少可用下限为 {floor}，"
+                f"对标签 {label_id} 签发许可后可用数为 {len(available) - 1}，"
+                "将跌破下限；签发已拒绝且未留下任何变更",
+            )
+        if not permit_id:
+            permit_id = f"MT-{self.node_id}-{self.clock.counter + 1:06d}"
+            while permit_id in self.permits:
+                permit_id = f"MT-{self.node_id}-{self.clock.tick():06d}"
+        self._emit(
+            E.PERMIT_ISSUED,
+            {"permit_id": permit_id, "label_id": label_id, "store_id": store_id,
+             "terminal_id": terminal_id, "issued_at": self._now_str()},
+        )
+        return self._public_permit(self.permits[permit_id])
+
+    @_serialized
+    def request_permit_revoke(self, permit_id: str,
+                              revoke_id: str | None = None) -> dict:
+        """总部请求撤销**尚未开始**的许可。
+
+        只是撤销请求：可用性继续扣除，直到收到终端作废确认或完工回报。
+        总部已知开工（STARTED）后不允许撤销；REVOKE_REQUESTED 重复请求幂等。
+        签发门店即使已清退，许可作为物理签事实仍可撤销/完工。
+        """
+        p = self.permits.get(permit_id)
+        if p is None:
+            raise DomainError("UNKNOWN_PERMIT", f"检修许可 {permit_id} 不存在")
+        if p["status"] == PERMIT_REVOKE_REQUESTED:
+            return self._public_permit(p)
+        if p["status"] == PERMIT_STARTED:
+            raise DomainError(
+                "PERMIT_ALREADY_STARTED",
+                f"许可 {permit_id} 已有开工回报，已开工的许可须等完工，不能撤销")
+        if p["status"] == PERMIT_COMPLETED:
+            raise DomainError("PERMIT_RESOLVED",
+                               f"许可 {permit_id} 已完工解除，无需撤销")
+        if p["status"] == PERMIT_REVOKED:
+            raise DomainError("PERMIT_RESOLVED",
+                               f"许可 {permit_id} 已作废解除，无需撤销")
+        if not revoke_id:
+            revoke_id = f"RV-{self.node_id}-{self.clock.counter + 1:06d}"
+        self._emit(
+            E.PERMIT_REVOKE_REQUESTED,
+            {"permit_id": permit_id, "revoke_id": revoke_id,
+             "requested_at": self._now_str()},
+        )
+        return self._public_permit(self.permits[permit_id])
+
+    @_serialized
+    def terminal_sync(self, terminal_id: str) -> dict:
+        """终端拉取：该终端名下全部许可的最新总部状态 + 尚未裁定的撤销请求。
+
+        ``revoke_requests`` 只含总部已发出、但还没收到终端 ACK/DENIED 的撤销；
+        即使开工回报先到使许可状态变为 STARTED，撤销请求仍会继续投递，直到
+        终端按本地动作先后给出裁定。
+        """
+        if not terminal_id:
+            raise DomainError("MISSING_FIELD", "缺少 terminal_id")
+        mine = [p for p in self.permits.values() if p["terminal_id"] == terminal_id]
+        permits = [self._public_permit(p)
+                   for p in sorted(mine, key=lambda x: x["permit_id"])]
+        revoke_requests = [
+            {"permit_id": p["permit_id"], "revoke_id": p["revoke_id"],
+             "requested_at": p.get("revoke_requested_at")}
+            for p in sorted(mine, key=lambda x: x["permit_id"])
+            if p.get("revoke_pending") and p.get("revoke_id")]
+        return {"terminal_id": terminal_id, "permits": permits,
+                "revoke_requests": revoke_requests,
+                "clock": {"counter": self.clock.counter, "node": self.clock.node}}
+
+    @_serialized
+    def receive_terminal_reports(self, terminal_id: str, reports: list) -> dict:
+        """接收终端回报（可批量）。每条回报以 message_id 幂等去重。
+
+        回报种类：
+        - START         离线/在线开工事实（可能迟于 COMPLETE 到达）；
+        - COMPLETE      实际完工 -> 解除许可、恢复可用性；
+        - REVOKE_ACK    终端确认撤销已生效、许可作废且无法再开工 -> 解除；
+        - REVOKE_DENIED 终端处理撤销时本地已先完成开工 -> 撤销无效，等完工。
+
+        旧许可的迟到回报按 permit_id 路由到旧许可，绝不改变新许可。
+        单条坏消息只在结果中标记 accepted=False，不影响同批其它消息。
+        """
+        if not isinstance(reports, list) or not reports:
+            raise DomainError("MISSING_REPORTS", "reports 必须是非空数组")
+        results = []
+        for report in reports:
+            results.append(self._receive_one_report(terminal_id, report or {}))
+        return {"terminal_id": terminal_id, "results": results}
+
+    def _receive_one_report(self, terminal_id: str, report: dict) -> dict:
+        message_id = report.get("message_id")
+        permit_id = report.get("permit_id")
+        kind = report.get("kind")
+        try:
+            if not message_id or not permit_id or not kind:
+                raise DomainError("MISSING_FIELD",
+                                  "回报必须包含 message_id/permit_id/kind")
+            if kind not in PERMIT_REPORT_EVENTS:
+                raise DomainError("BAD_REPORT_KIND",
+                                  f"未知回报类型 {kind}")
+            body_terminal = report.get("terminal_id")
+            if body_terminal and body_terminal != terminal_id:
+                raise DomainError("TERMINAL_MISMATCH",
+                                  f"回报终端 {body_terminal} 与路径终端 {terminal_id} 不一致")
+            seen = self.permit_messages.get(message_id)
+            if seen is not None:
+                if seen["permit_id"] != permit_id or seen["kind"] != kind:
+                    raise DomainError(
+                        "MESSAGE_ID_CONFLICT",
+                        f"消息编号 {message_id} 已用于其它回报")
+                p = self.permits.get(permit_id)
+                return {"message_id": message_id, "accepted": True,
+                        "duplicate": True,
+                        "permit": self._public_permit(p) if p else None}
+            p = self.permits.get(permit_id)
+            if p is None:
+                raise DomainError("UNKNOWN_PERMIT", f"检修许可 {permit_id} 不存在")
+            if p["terminal_id"] != terminal_id:
+                raise DomainError("TERMINAL_MISMATCH",
+                                  f"许可 {permit_id} 不属于终端 {terminal_id}")
+            payload = {
+                "message_id": message_id,
+                "permit_id": permit_id,
+                "terminal_id": terminal_id,
+                "terminal_seq": report.get("terminal_seq"),
+                "local_ltime": report.get("local_ltime"),
+                "occurred_at": report.get("occurred_at"),
+                "revoke_id": report.get("revoke_id") or p.get("revoke_id"),
+            }
+            self._emit(PERMIT_REPORT_EVENTS[kind], payload,
+                       observe=[report.get("local_ltime")])
+            return {"message_id": message_id, "accepted": True,
+                    "duplicate": False,
+                    "permit": self._public_permit(self.permits[permit_id])}
+        except DomainError as e:
+            return {"message_id": message_id, "accepted": False,
+                    "error": e.code, "message": e.message}
+
+    @_serialized
+    def list_permits(self, label_id: str | None = None, store_id: str | None = None,
+                     status: str | None = None, terminal_id: str | None = None) -> list:
+        out = []
+        for p in self.permits.values():
+            if label_id is not None and p["label_id"] != label_id:
+                continue
+            if status is not None and p["status"] != status:
+                continue
+            if terminal_id is not None and p["terminal_id"] != terminal_id:
+                continue
+            if store_id is not None and self._permit_current_store(p) != store_id:
+                continue
+            out.append(self._public_permit(p))
+        out.sort(key=lambda x: (x["issued_ltime"]["counter"],
+                                x["issued_ltime"]["node"], x["permit_id"]))
+        return out
+
+    @_serialized
+    def list_label_permits(self, label_id: str) -> list:
+        self._require_label(label_id)
+        return self.list_permits(label_id=label_id)
+
+    @_serialized
+    def get_permit(self, permit_id: str) -> dict:
+        p = self.permits.get(permit_id)
+        if p is None:
+            raise DomainError("UNKNOWN_PERMIT", f"检修许可 {permit_id} 不存在")
+        return self._public_permit(p)
+
+    def _permit_current_store(self, p: dict) -> str:
+        """许可跟随物理签：标签当前挂牌店；未挂牌（清退释放/退回）时回落到签发店。"""
+        aid = self.open_assignment.get(p["label_id"])
+        if aid is not None and aid in self.assignments:
+            return self.assignments[aid]["store_id"]
+        return p["issued_store_id"]
+
+    # ---- 许可事件应用（重放）----
+    def _on_MinAvailableSet(self, ev):
+        p = ev["payload"]
+        self.floors[p["store_id"]] = int(p["min_available"])
+
+    def _on_PermitIssued(self, ev):
+        p = ev["payload"]
+        rec = {
+            "permit_id": p["permit_id"],
+            "label_id": p["label_id"],
+            "terminal_id": p["terminal_id"],
+            "issued_store_id": p["store_id"],
+            "status": PERMIT_ISSUED,
+            "issued_ltime": LTime.parse(ev["ltime"]),
+            "issued_at": p.get("issued_at"),
+            "revoke_id": None,
+            "revoke_requested_at": None,
+            # 撤销请求是否尚未收到终端裁定（ACK/DENIED）。START 回报不清除它，
+            # 因为"撤销与离线开工相遇"时终端仍需就该撤销请求给出裁定。
+            "revoke_pending": False,
+            "start": None,
+            "complete": None,
+            "revoke_ack": None,
+            "revoke_denied": None,
+        }
+        self.permits[rec["permit_id"]] = rec
+        self.open_permit_by_label[rec["label_id"]] = rec["permit_id"]
+
+    def _on_PermitRevokeRequested(self, ev):
+        p = ev["payload"]
+        rec = self.permits[p["permit_id"]]
+        rec["revoke_id"] = p["revoke_id"]
+        rec["revoke_requested_at"] = p.get("requested_at")
+        rec["revoke_pending"] = True
+        if rec["status"] == PERMIT_ISSUED:
+            rec["status"] = PERMIT_REVOKE_REQUESTED
+
+    def _on_PermitStartReported(self, ev):
+        self._apply_permit_report(ev, "START")
+
+    def _on_PermitCompleteReported(self, ev):
+        self._apply_permit_report(ev, "COMPLETE")
+
+    def _on_PermitRevokeConfirmed(self, ev):
+        self._apply_permit_report(ev, "REVOKE_ACK")
+
+    def _on_PermitRevokeDenied(self, ev):
+        self._apply_permit_report(ev, "REVOKE_DENIED")
+
+    def _apply_permit_report(self, ev: dict, kind: str) -> None:
+        p = ev["payload"]
+        message_id = p["message_id"]
+        self.permit_messages[message_id] = {
+            "permit_id": p["permit_id"], "kind": kind}
+        rec = self.permits[p["permit_id"]]
+        fact = {
+            "message_id": message_id,
+            "terminal_seq": p.get("terminal_seq"),
+            "ltime": _lt(p.get("local_ltime")),
+            "occurred_at": p.get("occurred_at"),
+            "revoke_id": p.get("revoke_id"),
+        }
+        if kind == "START":
+            if rec["start"] is None:
+                rec["start"] = fact
+            # 迟到的开工回报（可能晚于完工/作废）只补记事实，不回退终态。
+            if rec["status"] in (PERMIT_ISSUED, PERMIT_REVOKE_REQUESTED):
+                rec["status"] = PERMIT_STARTED
+        elif kind == "COMPLETE":
+            if rec["complete"] is None:
+                rec["complete"] = fact
+            # 实际完工是法定解除路径之一，同时终结尚未裁定的撤销请求。
+            rec["revoke_pending"] = False
+            # 实际完工是法定解除路径之一；已解除的许可保持终态（重复/迟到消息）。
+            if rec["status"] not in PERMIT_RESOLVED:
+                rec["status"] = PERMIT_COMPLETED
+                self.open_permit_by_label.pop(rec["label_id"], None)
+        elif kind == "REVOKE_ACK":
+            if rec["revoke_ack"] is None:
+                rec["revoke_ack"] = fact
+            rec["revoke_pending"] = False
+            # 终端在本地先作废：许可解除。若总部已先收到开工（STARTED），
+            # 说明开工动作在先，仍须等完工，不被 ACK 回退。
+            if rec["status"] in (PERMIT_ISSUED, PERMIT_REVOKE_REQUESTED):
+                rec["status"] = PERMIT_REVOKED
+                self.open_permit_by_label.pop(rec["label_id"], None)
+        elif kind == "REVOKE_DENIED":
+            if rec["revoke_denied"] is None:
+                rec["revoke_denied"] = fact
+            rec["revoke_pending"] = False
+            # 终端裁定：处理撤销时本地已先开工 -> 撤销无效，按已开工等完工。
+            if rec["status"] in (PERMIT_ISSUED, PERMIT_REVOKE_REQUESTED):
+                rec["status"] = PERMIT_STARTED
+
+    def _public_report_fact(self, fact: dict | None) -> dict | None:
+        if fact is None:
+            return None
+        return {
+            "message_id": fact["message_id"],
+            "terminal_seq": fact.get("terminal_seq"),
+            "local_ltime": self._lt_dict(fact.get("ltime")),
+            "occurred_at": fact.get("occurred_at"),
+            "revoke_id": fact.get("revoke_id"),
+        }
+
+    def _public_permit(self, p: dict) -> dict:
+        return {
+            "permit_id": p["permit_id"],
+            "label_id": p["label_id"],
+            "terminal_id": p["terminal_id"],
+            "store_id": p["issued_store_id"],
+            "current_store_id": self._permit_current_store(p),
+            "status": p["status"],
+            "availability_effect": (
+                "DEDUCTED" if p["status"] not in PERMIT_RESOLVED else "RESTORED"),
+            "issued_ltime": self._lt_dict(p["issued_ltime"]),
+            "issued_at": p.get("issued_at"),
+            "revoke_id": p.get("revoke_id"),
+            "revoke_requested_at": p.get("revoke_requested_at"),
+            "revoke_pending": p.get("revoke_pending", False),
+            "start": self._public_report_fact(p.get("start")),
+            "complete": self._public_report_fact(p.get("complete")),
+            "revoke_ack": self._public_report_fact(p.get("revoke_ack")),
+            "revoke_denied": self._public_report_fact(p.get("revoke_denied")),
+        }
+
+    # ------------------------------------------------------------------
     # 查询
     # ------------------------------------------------------------------
     @_serialized
@@ -952,12 +1472,18 @@ class ESLService:
             and c["status"] == PENDING
         ]
         pending.sort(key=lambda c: c["change_id"])
+        maint_pid = self.open_permit_by_label.get(label_id)
+        maint = self.permits.get(maint_pid) if maint_pid else None
+        maintenance = (self._public_permit(maint)
+                       if maint is not None and maint["status"] not in PERMIT_RESOLVED
+                       else None)
         return {
             "label_id": label_id,
             "store_id": a["store_id"],
             "assignment_id": open_id,
             "confirmed": confirmed,
             "pending": pending,
+            "maintenance": maintenance,
         }
 
     @_serialized
@@ -1045,6 +1571,12 @@ class ESLService:
                                      key=lambda p: p["payment_id"])
                               if p["store_id"] == sid]}
                 for sid, rec in sorted(self.decommissioned.items())],
+            "store_floors": dict(sorted(self.floors.items())),
+            "availability": [self._availability_public(sid)
+                            for sid in sorted(self.stores)],
+            "permits": [self._public_permit(p)
+                        for p in sorted(self.permits.values(),
+                                        key=lambda p: p["permit_id"])],
             "clock": {"counter": self.clock.counter, "node": self.clock.node},
         }
 

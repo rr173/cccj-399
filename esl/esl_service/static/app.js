@@ -189,6 +189,7 @@ async function runScenario() {
 
     logStep("场景结束。可在下方继续查询 / 手动操作；重启服务后凭据与历史仍在。", "ok");
     await refreshIntervals();
+    await Promise.all([refreshAvailability(), refreshPermits()]);
   } catch (e) {
     logLine("场景执行出错：" + e.message, "bad");
   } finally {
@@ -203,6 +204,7 @@ $("btn-reset").onclick = async () => {
   $("scenario-log").innerHTML = "";
   show("query-result", { reset: true });
   await refreshIntervals();
+  await Promise.all([refreshAvailability(), refreshPermits()]);
 };
 $("btn-current").onclick = async () =>
   show("query-result", await api("GET",
@@ -244,4 +246,81 @@ $("btn-correct").onclick = async () => {
   } catch (e) { show("action-result", { error: e.message }); }
 };
 
+// ---------- 检修许可 / 可用数量 ----------
+const PERMIT_PILL = {
+  ISSUED: "PENDING", REVOKE_REQUESTED: "PENDING", STARTED: "PENDING",
+  COMPLETED: "CONFIRMED", REVOKED: "REJECTED",
+};
+
+async function refreshAvailability() {
+  try {
+    const all = await api("GET", "/api/availability");
+    let html = "<table><tr><th>门店</th><th>下限</th><th>在架</th><th>可用</th>" +
+      "<th>检修中</th><th>下限校验</th><th>检修标签</th></tr>";
+    for (const s of all.stores) {
+      const maint = s.maintenance_labels
+        .map((m) => `${m.label_id}(${m.permit_id}/${m.status})`).join("，") || "—";
+      html += `<tr><td>${s.store_id}</td><td>${s.min_available}</td><td>${s.on_shelf_count}</td>` +
+        `<td><b>${s.available_count}</b></td><td>${s.maintenance_count}</td>` +
+        `<td>${s.floor_satisfied ? '<span class="pill CONFIRMED">达标</span>'
+          : '<span class="pill REJECTED">破限</span>'}</td><td>${maint}</td></tr>`;
+    }
+    $("availability-table").innerHTML = html + "</table>";
+  } catch (e) {
+    $("availability-table").innerHTML = `<span class="muted">${e.message}</span>`;
+  }
+}
+
+async function refreshPermits() {
+  try {
+    const data = await api("GET", "/api/permits");
+    if (!data.permits.length) {
+      $("permits-table").innerHTML = '<span class="muted">（暂无检修许可）</span>';
+      return;
+    }
+    let html = "<table><tr><th>申请编号</th><th>标签</th><th>签发店</th><th>当前店</th>" +
+      "<th>状态</th><th>可用性</th><th>开工</th><th>完工/作废</th></tr>";
+    for (const p of data.permits.slice().reverse()) {
+      const pillCls = PERMIT_PILL[p.status] || "PENDING";
+      const finish = p.complete
+        ? `完工 ${p.complete.message_id}`
+        : p.revoke_ack ? `作废确认 ${p.revoke_ack.message_id}`
+        : p.revoke_denied ? `撤销被拒 ${p.revoke_denied.message_id}` : "—";
+      html += `<tr><td>${p.permit_id}</td><td>${p.label_id}</td><td>${p.store_id}</td>` +
+        `<td>${p.current_store_id}</td>` +
+        `<td><span class="pill ${pillCls}">${p.status}</span></td>` +
+        `<td>${p.availability_effect === "DEDUCTED" ? "扣除中" : "已恢复"}</td>` +
+        `<td>${p.start ? p.start.message_id : "—"}</td><td>${finish}</td></tr>`;
+    }
+    $("permits-table").innerHTML = html + "</table>";
+  } catch (e) {
+    $("permits-table").innerHTML = `<span class="muted">${e.message}</span>`;
+  }
+}
+
+$("btn-floor").onclick = async () => {
+  try {
+    const r = await api("POST",
+      `/api/stores/${encodeURIComponent($("m-store").value)}/min-available`,
+      { min_available: parseInt($("m-floor").value, 10) });
+    show("maint-result", r);
+    await refreshAvailability();
+  } catch (e) { show("maint-result", { error: e.message }); }
+};
+$("btn-avail").onclick = refreshAvailability;
+$("btn-permits").onclick = refreshPermits;
+$("btn-permit").onclick = async () => {
+  try {
+    const body = { label_id: $("m-label").value };
+    const pid = $("m-permit").value.trim();
+    if (pid) body.permit_id = pid;
+    const r = await api("POST", "/api/permits", body);
+    show("maint-result", r);
+    $("m-permit").value = "";
+    await Promise.all([refreshAvailability(), refreshPermits()]);
+  } catch (e) { show("maint-result", { error: e.message }); }
+};
+
 refreshIntervals();
+refreshAvailability();
+refreshPermits();

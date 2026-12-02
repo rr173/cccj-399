@@ -12,9 +12,10 @@ python3 run.py --db esl.db --port 8080
 ```
 
 ```bash
-python3 -m unittest discover -s tests   # 54 个测试
+python3 -m unittest discover -s tests   # 91 个测试（含 37 个检修许可测试）
 python3 examples/scenario.py            # 示例场景（甲店10元 → 乙店8元 → 甲店凭据迟到）
 python3 examples/scenario.py --decommission   # 门店清退示例（见下文）
+python3 examples/maintenance_scenario.py       # 检修许可全流程（含离线/撤销竞态/重启/清退续办）
 ```
 
 ## 需求到设计的映射
@@ -129,6 +130,160 @@ python3 examples/scenario.py --decommission       # 清退示例
 - 建议不要在服务运行期间用外部工具改写该 SQLite 文件；`/api/admin/reset` 仅用于演示。
 - 付款状态只有 `PENDING` / `SETTLED`，不对接真实支付渠道；前端无需改动。
 
+## 检修许可与门店可用数量下限
+
+营业期间维修员需要轮流检修电子价签。本模块在既有事件溯源后台上增加
+**检修许可（Maintenance Permit）**：总部按店设置最少可用价签数，
+维修终端凭许可离线作业，总部与终端都能在重启后继续未结束的检修。
+全部新事实仍写入同一个 SQLite 事件日志（新事件类型，老数据库直接接续）。
+
+### 核心规则
+
+- **可用数量**：某店"在架（有未关闭挂牌）且没有未解除检修许可"的价签数。
+  许可状态为 `COMPLETED` / `REVOKED` 即已解除；`ISSUED` /
+  `REVOKE_REQUESTED` / `STARTED` 均未解除，对应签不可用。
+- **下限**：`POST /api/stores/{id}/min-available` 设置，默认 `0`。
+  系统始终维护不变量 `可用数 ≥ 下限`（仅对仍营业、未清退的门店）。
+- **签发即扣**：对一块**在架**签签发许可的同一事件立即把它从可用中扣除，
+  不需要等终端开工回报。签发前校验 `扣减后可用 ≥ 下限`，否则
+  `409 FLOOR_BREACH`，不写任何事件。
+- **一签一许可**：同一物理签同时只能有一个未解除许可，重复签发
+  `409 PERMIT_ALREADY_OPEN`；同一申请编号（`permit_id`）重送只返回原许可。
+- **四类操作的下限守卫**（全部在发出事件前完成校验，拒绝即无部分变更）：
+  - 签发许可：目标签原本可用，可用数 −1；
+  - 设置下限：新下限不得高于当前可用（`FLOOR_EXCEEDS_AVAILABLE`）；
+  - 退回在架签：若该签是普通可用签，可用数 −1 后仍须 ≥ 下限；
+    带未解除许可的签本就不计可用，退回不改变可用数；
+  - 调拨：先按源店退回规则预检（整笔调拨先校验后发事件，被拒不产生
+    "已退回未挂牌"）；目标店挂牌只可能增加/不变可用数，不会破下限。
+- **许可随物理签走**：调拨后许可记录不变，`current_store_id` 随挂牌点
+  重算，签在新店仍因该许可不可用；完工/作废后在新店恢复可用。
+- **门店清退的衔接**：清退仍按原约定冻结、物理删除该店业务事件并释放挂牌；
+  但检修许可事件属于**物理签生命周期事实**，清理时显式保留
+  （`PERMIT_EVENT_TYPES` 不参与删除、字节残留扫描与"残留事件"判定）。
+  清退后未解除的许可继续有效：标签被释放，之后挂牌到任何门店，
+  许可仍跟随并扣减该店可用；终端仍可回报完工/作废。
+
+### 许可状态机与离线竞态
+
+```
+签发 ──► ISSUED ──总部请求撤销──► REVOKE_REQUESTED ──终端 ACK(未开工先作废)──► REVOKED(恢复可用)
+           │                            │
+           │                            └──终端 DENIED(本地已先开工)──► STARTED ──完工回报──► COMPLETED(恢复可用)
+           └──终端 START 回报──────────► STARTED ──完工回报──────────────────────────────► COMPLETED
+```
+
+- 总部只能对**自己已知未开工**（`ISSUED`）的许可请求撤销；已收到开工回报后
+  再撤销返回 `409 PERMIT_ALREADY_STARTED`。
+- 撤销请求是一条独立消息（带 `revoke_id`），终端通过
+  `GET /api/terminal/{tid}/sync` 的 `revoke_requests` 拉取；在收到终端
+  `REVOKE_ACK` / `REVOKE_DENIED` 之前，总部一直保留该待裁定请求
+  （即使开工回报先到、状态已变 `STARTED`）。
+- **撤销与离线开工相遇时，以终端本地动作日志实际先完成的动作为准**：
+  - 终端处理撤销时本地已是 `STARTED` → 回 `REVOKE_DENIED`，撤销无效，
+    许可等完工；
+  - 本地仍是 `RECEIVED` → 置本地 `VOIDED` 并回 `REVOKE_ACK`；此后终端
+    对该许可的 `start` 一律本地拒绝，即使 sync 重新下发旧许可也不能开工。
+- **恢复可用性只有两条路径**：终端确认作废（`REVOKED`）或收到实际完工回报
+  （`COMPLETED`）。撤销请求本身、`DENIED`、开工回报都不恢复可用性。
+- **乱序与重送**：
+  - `COMPLETE` 可先于 `START` 到达：先置 `COMPLETED` 恢复，迟到的
+    `START` 只补记事实、不回退终态；
+  - 旧许可的回报可能晚于新许可签发：所有回报按 `permit_id` 路由，
+    旧消息绝不触碰新许可；同一物理签的可用扣减始终只来自当前未解除许可；
+  - 每条终端回报带稳定 `message_id`，总部按消息编号幂等去重
+    （重送返回 `duplicate:true`，不重复落事件）；同一 `message_id`
+    用于不同许可/类型返回 `MESSAGE_ID_CONFLICT`；
+  - 所有状态在 SQLite 事件日志中，总部重启重放恢复；终端本地另有
+    SQLite（许可快照 + 发件箱 + 动作日志），新进程打开同一文件即"终端重启"，
+    未发送消息在下次 `sync` 按原 `message_id` 补发。
+
+### HTTP 入口（检修部分）
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| POST | `/api/stores/{store_id}/min-available` | 设置最少可用数 `{min_available}`（非负整数，默认 0）；返回该店可用性 |
+| GET | `/api/stores/{store_id}/availability` | 单店可用数量、下限、在架/检修明细与 `floor_satisfied` |
+| GET | `/api/availability` | 全部在营门店的可用性汇总 |
+| POST | `/api/permits` | 签发许可 `{label_id, permit_id?, terminal_id?}`；`permit_id` 即申请编号，重送幂等；`terminal_id` 默认 `TERM-MAINT-1` |
+| POST | `/api/permits/{permit_id}/revoke` | 总部请求撤销未开工许可 `{revoke_id?}`（重复请求幂等） |
+| GET | `/api/permits?label_id=&store_id=&status=&terminal_id=` | 许可列表（`store_id` 按标签当前所在店过滤） |
+| GET | `/api/permits/{permit_id}` | 许可详情：状态、撤销、开工/完工/裁定回报与可用性影响 |
+| GET | `/api/labels/{label_id}/permits` | 某物理签的全部许可（含已解除） |
+| GET | `/api/labels/{id}/current` | 在架价之外新增 `maintenance` 字段（当前未解除许可或 null） |
+| GET | `/api/terminal/{terminal_id}/sync` | 终端拉取：`permits`（全量快照）+ `revoke_requests`（待裁定撤销） |
+| POST | `/api/terminal/{terminal_id}/reports` | 终端回报：单条回报对象或 `{"reports":[...]}` 批量；`kind` 为 `START/COMPLETE/REVOKE_ACK/REVOKE_DENIED`，每条含 `message_id` |
+| GET | `/api/state` | 全量投影新增 `store_floors`、`availability`、`permits` |
+
+业务拒绝统一返回 `409`（`FLOOR_BREACH` / `FLOOR_EXCEEDS_AVAILABLE` /
+`PERMIT_ALREADY_OPEN` / `PERMIT_ALREADY_STARTED` / `PERMIT_RESOLVED` /
+`PERMIT_ID_CONFLICT` / `MESSAGE_ID_CONFLICT` 等）；许可不存在返回 `404
+UNKNOWN_PERMIT`。批量回报中单条失败只在该条 `accepted:false` 中体现，
+不影响同批其它消息。
+
+### curl 速览（检修主线）
+
+```bash
+B=http://127.0.0.1:8080
+# 门店与价签（沿用既有入口）
+curl -X POST $B/api/stores -d '{"store_id":"jia","name":"甲店"}'
+for L in D1 D2 D3; do
+  curl -X POST $B/api/labels -d "{\"label_id\":\"$L\"}"
+  curl -X POST $B/api/labels/$L/assign -d '{"store_id":"jia"}'
+done
+# 下限 2：3 块签时可同时检修至多 1 块（可用不得低于 2）
+curl -X POST $B/api/stores/jia/min-available -d '{"min_available":2}'
+curl $B/api/stores/jia/availability
+# 签发许可：立即扣减（可用 3 -> 2）
+curl -X POST $B/api/permits -d '{"permit_id":"MT-1","label_id":"D1"}'
+# 再签 D2 会把可用压到 1 < 2 -> 409 FLOOR_BREACH，且无许可落库
+curl -X POST $B/api/permits -d '{"permit_id":"MT-2","label_id":"D2"}'
+# 总部请求撤销（终端未开工时）
+curl -X POST $B/api/permits/MT-1/revoke -d '{}'
+# 终端回报作废确认（message_id 为重送幂等键）
+curl -X POST $B/api/terminal/TERM-MAINT-1/reports -d '{
+  "message_id":"MSG-MT-1-ACK", "permit_id":"MT-1", "kind":"REVOKE_ACK",
+  "terminal_id":"TERM-MAINT-1", "terminal_seq":1,
+  "local_ltime":{"counter":1,"node":"term:TERM-MAINT-1"}}'
+curl $B/api/permits/MT-1
+```
+
+### 独立维修终端模拟端
+
+`esl_service/terminal_agent.py` 是可独立运行的终端模拟程序（纯标准库），
+自带 SQLite（默认 `terminal.db`）保存许可快照、本地状态机、动作日志与
+发件箱。每次命令都是一个新进程，因此天然模拟"终端重启"；`--offline`
+表示与总部断开，动作照常落本地库。
+
+```bash
+# 1) 联网同步：拉取许可（并补发任何排队消息）
+python3 esl_service/terminal_agent.py --db term.db --url $B sync
+# 2) 断开总部，对已收到的许可登记开工 / 完工（分别是独立进程 = 重启续做）
+python3 esl_service/terminal_agent.py --db term.db --offline start MT-1
+python3 esl_service/terminal_agent.py --db term.db --offline complete MT-1
+# 3) 恢复连接（新进程）：补发开工/完工；同时拉取并裁定撤销请求
+python3 esl_service/terminal_agent.py --db term.db sync
+# 4) 查看终端本地状态、发件箱与动作日志
+python3 esl_service/terminal_agent.py --db term.db status
+```
+
+终端在 `sync` 中自动完成撤销竞态裁定：本地已开工回 `REVOKE_DENIED`，
+未开工则本地置 `VOIDED` 并回 `REVOKE_ACK`；对 `VOIDED` 许可执行
+`start` 会输出 `ok:false, reason:LOCAL_VOIDED` 并以退出码 2 拒绝。
+连不上总部时 `sync` 返回 `connected:false` 且消息保留在发件箱，下次再发。
+
+一键端到端演示（自动拉起/重启总部子进程与终端子进程，覆盖下限拦截、
+离线作业、两种撤销竞态、乱序/旧消息、调拨跟签、清退保留许可、
+双端重启续办，每步带断言）：
+
+```bash
+python3 examples/maintenance_scenario.py                 # 临时目录 + 自动端口
+python3 examples/maintenance_scenario.py --dir /tmp/maint-demo --port 18090
+```
+
+自动化测试：`tests/test_maintenance.py`（37 个用例，含真实 HTTP 服务与
+终端代理对象对打、SQLite 文件重启、清退字节级保留校验、调拨原子性）。
+
 ## HTTP API
 
 | 方法 | 路径 | 说明 |
@@ -151,6 +306,13 @@ python3 examples/scenario.py --decommission       # 清退示例
 | POST | `/api/admin/reset` | 清空（仅演示用） |
 | POST/GET | `/api/payments…` | 门店清退的待付款登记、查询、结清（见上节） |
 | POST/GET | `/api/decommissions…` | 门店清退受理与结果查询（见上节） |
+| POST | `/api/stores/{id}/min-available` | 设置门店最少可用价签数 `{min_available}`（默认 0，高于当前可用则 409） |
+| GET | `/api/stores/{id}/availability` · `/api/availability` | 单店/全部门店可用数量、下限与检修明细 |
+| POST | `/api/permits` | 签发检修许可 `{label_id, permit_id?, terminal_id?}`（申请编号幂等，签发即扣可用） |
+| POST | `/api/permits/{id}/revoke` | 请求撤销尚未开工的许可 |
+| GET | `/api/permits` · `/api/permits/{id}` · `/api/labels/{id}/permits` | 许可列表/详情/按物理签查询 |
+| GET | `/api/terminal/{tid}/sync` | 维修终端拉取许可与待裁定撤销请求 |
+| POST | `/api/terminal/{tid}/reports` | 终端回报 `START/COMPLETE/REVOKE_ACK/REVOKE_DENIED`（`message_id` 幂等） |
 
 价格以元输入（`price: 10`）、内部以分存储比较。所有命令按客户端单号幂等，
 重复提交返回原结果，适合离线重传。

@@ -25,6 +25,8 @@ import os
 import sqlite3
 import threading
 
+from .events import PERMIT_EVENT_TYPES
+
 FROZEN = "FROZEN"
 COMPLETED = "COMPLETED"
 
@@ -156,6 +158,10 @@ class EventStore:
             events = self.load_all()
         mine, shared = set(), set()
         for ev in events:
+            # 检修许可事件是物理签生命周期事实，门店清退时按业务约定保留，
+            # 不参与"该店独有标识"的推导与残留判定。
+            if ev["type"] in PERMIT_EVENT_TYPES:
+                continue
             p = ev["payload"]
             if not isinstance(p, dict):
                 continue
@@ -383,9 +389,10 @@ class EventStore:
 
             rows = self._conn.execute(
                 "SELECT event_id FROM events"
-                " WHERE json_extract(payload, '$.store_id') = ?"
-                " OR json_extract(payload, '$.to_store_id') = ?",
-                (store_id, store_id)).fetchall()
+                " WHERE type NOT IN (" + ",".join("?" * len(PERMIT_EVENT_TYPES)) + ")"
+                " AND (json_extract(payload, '$.store_id') = ?"
+                " OR json_extract(payload, '$.to_store_id') = ?)",
+                (*sorted(PERMIT_EVENT_TYPES), store_id, store_id)).fetchall()
             if rows:
                 raise sqlite3.DatabaseError(
                     "该门店事件仍在事件表中: "
@@ -424,9 +431,11 @@ class EventStore:
             if self.path != ":memory:":
                 # 完成前再扫一遍事件日志中是否还有该店独有标识（防止清理
                 # 之外残留的副本，例如极端情况下的事件重写）。
+                # 保留的检修许可事件不在清理范围内，跳过。
                 leftover = [
                     ev["event_id"] for ev in self.load_all()
-                    if isinstance(ev["payload"], dict)
+                    if ev["type"] not in PERMIT_EVENT_TYPES
+                    and isinstance(ev["payload"], dict)
                     and any(n in json.dumps(ev["payload"], ensure_ascii=False)
                             for n in needles)]
                 if leftover:
@@ -441,13 +450,16 @@ class EventStore:
             return {"finished_at": finished_at}
 
     def _delete_store_events_tx(self, store_id: str) -> int:
-        """删除 payload 中出现该门店编号的全部事件。"""
+        """删除 payload 中出现该门店编号的全部事件（检修许可事件保留）。"""
+        permit_placeholders = ",".join("?" * len(PERMIT_EVENT_TYPES))
         cur = self._conn.execute(
-            "DELETE FROM events WHERE json_extract(payload, '$.store_id') = ?"
+            f"DELETE FROM events WHERE type NOT IN ({permit_placeholders})"
+            " AND (json_extract(payload, '$.store_id') = ?"
             " OR json_extract(payload, '$.to_store_id') = ?"
             " OR (json_type(payload, '$.store_id') IS NULL"
-            "     AND instr(payload, ?) > 0)",
-            (store_id, store_id, json.dumps(store_id)))
+            "     AND instr(payload, ?) > 0))",
+            (*sorted(PERMIT_EVENT_TYPES),
+             store_id, store_id, json.dumps(store_id)))
         return cur.rowcount or 0
 
     def _scan_file(self, needles: list, other_store_names: list) -> list:

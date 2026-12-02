@@ -101,6 +101,33 @@
     <h2>④ 历史显示区间一览 <span class="tip">已核对 = 由手持机写入确认产生；纠正后不再进入理赔依据</span></h2>
     <div id="intervals-table"></div>
   </section>
+
+  <section>
+    <h2>⑤ 检修许可与门店可用数量 <span class="tip">可用 = 在架且无未解除许可；签发即扣；下限守住营业门店</span></h2>
+    <div class="row">
+      <div>
+        <h2 style="font-size:13px">门店可用数量 / 下限</h2>
+        门店
+        <select id="m-store"><option value="jia">甲店 jia</option><option value="yi">乙店 yi</option><option value="bing">丙店 bing</option></select>
+        下限 <input id="m-floor" value="0" style="width:70px">
+        <button id="btn-floor">设置下限</button>
+        <button id="btn-avail" class="gray">刷新可用</button>
+        <div id="availability-table"></div>
+      </div>
+      <div>
+        <h2 style="font-size:13px">签发检修许可 <span class="tip">申请编号可留空由总部生成；同一编号重送返回原许可</span></h2>
+        标签 <input id="m-label" value="D1">
+        申请编号 <input id="m-permit" placeholder="留空自动生成" style="width:180px">
+        <button id="btn-permit">签发许可</button>
+        <button id="btn-permits" class="gray">刷新许可列表</button>
+        <pre id="maint-result">（操作结果以 JSON 显示）</pre>
+      </div>
+    </div>
+    <div id="permits-table"></div>
+    <p class="muted">离线开工/完工、撤销竞态与补发由独立终端模拟端完成：
+      <code>python3 esl_service/terminal_agent.py --db term.db sync|start &lt;许可号&gt;|complete &lt;许可号&gt; [--offline]</code>；
+      全流程见 <code>python3 examples/maintenance_scenario.py</code>。</p>
+  </section>
 </main>
 <script src="/app.js"></script>
 </body>
