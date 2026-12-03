@@ -28,7 +28,9 @@ import uuid
 
 from . import events as E
 from .clock import LTime, LamportClock
+from .errors import DomainError
 from .store import COMPLETED, FROZEN, PAYMENT_PENDING, PAYMENT_SETTLED, EventStore
+from .transport import TransportMixin
 
 PENDING = "PENDING"
 CONFIRMED = "CONFIRMED"
@@ -63,15 +65,6 @@ PERMIT_REPORT_EVENTS = {
 }
 
 
-class DomainError(Exception):
-    """业务校验失败。code 供 API 层映射 HTTP 状态码。"""
-
-    def __init__(self, code: str, message: str):
-        super().__init__(f"{code}: {message}")
-        self.code = code
-        self.message = message
-
-
 def _serialized(fn):
     """命令/查询串行化：清退与其它操作并发时按实际受理顺序落定。"""
     import functools
@@ -100,7 +93,7 @@ def yuan_to_cents(price) -> int:
     raise ValueError(f"非法价格: {price!r}")
 
 
-class ESLService:
+class ESLService(TransportMixin):
     def __init__(self, event_store: EventStore, node_id: str = "hq"):
         self.event_store = event_store
         self.node_id = node_id
@@ -128,6 +121,8 @@ class ESLService:
         self.permits: dict = {}              # permit_id -> 许可投影
         self.open_permit_by_label: dict = {}  # label_id -> 未解除 permit_id
         self.permit_messages: dict = {}      # 终端回报 message_id -> {permit_id,kind}（重送去重）
+        # ---- 运输交割（运单 / 交接记录，全部由事件重放得到）----
+        self._reset_transport_projection()
         # 重启：先载入清退登记（决定冻结/不可再注册），再重放事件日志
         self._reload_from_store()
         # 中断恢复：FROZEN 的清退从冻结阶段继续完成。
@@ -163,6 +158,8 @@ class ESLService:
         self.permits.clear()
         self.open_permit_by_label.clear()
         self.permit_messages.clear()
+        self._reset_transport_projection()
+        self._retired_shipments = set(self.event_store.retired_shipment_ids())
         self.decommissioned = self.event_store.decommission_records()
         self.payments = {p["payment_id"]: p
                          for p in self.event_store.list_payments()}
@@ -238,6 +235,8 @@ class ESLService:
                      assignment_id: str | None = None, reported_ltime=None) -> dict:
         self._require_label(label_id)
         self._require_active_store(store_id)
+        # 在运单/退回交接中的签不能被旧的直接挂牌入口取走。
+        self._reject_if_in_transport(label_id)
         open_id = self.open_assignment.get(label_id)
         if open_id is not None:
             current = self.assignments[open_id]
@@ -270,6 +269,7 @@ class ESLService:
     def return_label(self, label_id: str, store_id: str | None = None,
                      reason: str = "returned", reported_ltime=None) -> dict:
         self._require_label(label_id)
+        self._reject_if_in_transport(label_id)
         open_id = self.open_assignment.get(label_id)
         if open_id is None:
             raise DomainError("LABEL_NOT_ASSIGNED", f"标签 {label_id} 当前未挂牌")
@@ -301,6 +301,7 @@ class ESLService:
         """
         self._require_label(label_id)
         self._require_active_store(to_store_id)
+        self._reject_if_in_transport(label_id)
         open_id = self.open_assignment.get(label_id)
         if open_id is None:
             raise DomainError("LABEL_NOT_ASSIGNED", f"标签 {label_id} 当前未挂牌")
@@ -828,6 +829,10 @@ class ESLService:
         rec = self.decommissioned[store_id]
         if rec["state"] == COMPLETED and not force:
             return
+        # 冻结后先改向仍在进行的交接：尚未交割给该店的签改为退回，应退给
+        # 已冻结发货店的签改交总部仓库，并把退出方尚未确认的交接记录清除。
+        # 改向事件以仍在营业的一方归属，清退删除原运单事件后仍可重放。
+        self._redirect_transport_for_decommission(store_id)
         snapshot = self.event_store.pending_snapshot(store_id)
         expected_ids = [p["payment_id"] for p in snapshot]
 
@@ -849,9 +854,23 @@ class ESLService:
                        if s["store_id"] != store_id and s.get("name")]
 
         def finish_projection():
-            self._purge_projection(store_id)
+            # 以数据库为准重放：清退删除的事件不再出现，改向事件恢复在途签；
+            # 这样内存投影与"重启后"完全一致，不会留下半笔在途占用。
+            self._reload_from_store()
+            if self.decommissioned.get(store_id, {}).get("state") != COMPLETED:
+                self.decommissioned[store_id]["state"] = rec["state"]
             self._verify_purged(store_id, expected_ids)
 
+        # 清退后整张运单若不再有仍在进行的交接（其事件已随该店删除），
+        # 记下运单号，避免旧运单号被后来的一次交割复用。
+        for sid, sh in self.shipments.items():
+            if all(c.get("redirect_action") is None
+                   and (c["from_store_id"] == store_id
+                        or c["to_store_id"] == store_id
+                        or c.get("return_store_id") == store_id)
+                   for c in sh["cases"]):
+                self._retired_shipments.add(sid)
+                self.event_store.retire_shipment(sid)
         try:
             self.event_store.purge_store(
                 store_id, other_names, expected, self._now_str(),
@@ -866,48 +885,6 @@ class ESLService:
             # 重启后从当前阶段继续，而不是重新冻结丢失快照。
             self._reload_from_store()
             raise
-
-    def _purge_projection(self, store_id: str) -> None:
-        self.stores.pop(store_id, None)
-        # 门店下限是门店资料，随清退清除；检修许可属于物理签事实，保留。
-        self.floors.pop(store_id, None)
-        for cid in [c["change_id"] for c in self.changes.values()
-                    if c["store_id"] == store_id]:
-            self.changes.pop(cid, None)
-        for cid in [c["confirmation_id"] for c in self.confirmations.values()
-                    if c["store_id"] == store_id]:
-            self.confirmations.pop(cid, None)
-        for cid in [c["confirmation_id"] for c in self.rejected_confirmations.values()
-                    if c["store_id"] == store_id]:
-            self.rejected_confirmations.pop(cid, None)
-        for iv_id in [i["interval_id"] for i in self.intervals.values()
-                      if i["store_id"] == store_id]:
-            iv = self.intervals.pop(iv_id, None)
-            if iv is not None:
-                lst = self.intervals_by_assignment.get(iv["assignment_id"], [])
-                if iv in lst:
-                    lst.remove(iv)
-        for cid in [c["correction_id"] for c in self.corrections.values()
-                    if c["store_id"] == store_id]:
-            self.corrections.pop(cid, None)
-        for tid in [t["ticket_id"] for t in self.claims.values()
-                    if t["store_id"] == store_id]:
-            self.claims.pop(tid, None)
-        removed = [aid for aid, a in self.assignments.items()
-                   if a["store_id"] == store_id]
-        for aid in removed:
-            self.assignments.pop(aid, None)
-            self.intervals_by_assignment.pop(aid, None)
-        # 任何指向已删租用的挂牌索引都必须释放（含中断后重放的残留）
-        for label_id, aid in list(self.open_assignment.items()):
-            if aid not in self.assignments:
-                self.open_assignment.pop(label_id, None)
-        # 凭据-付款关联在清退后不保留
-        for claim_id, link in list(self.claim_payments.items()):
-            link_store = (link["store_id"] if isinstance(link, dict)
-                          else self.payments.get(link, {}).get("store_id"))
-            if link_store == store_id:
-                self.claim_payments.pop(claim_id, None)
 
     def _verify_purged(self, store_id: str, expected_ids: list) -> None:
         """完成标记前校验内存投影中已无该店资料。不合格则抛异常保持 FROZEN。"""
@@ -1115,6 +1092,7 @@ class ESLService:
                     f"不能再用于 {label_id}")
             return self._public_permit(existing)
         self._require_label(label_id)
+        self._reject_if_in_transport(label_id)
         open_id = self.open_assignment.get(label_id)
         if open_id is None:
             raise DomainError(
@@ -1444,6 +1422,7 @@ class ESLService:
     def get_current(self, label_id: str, store_id: str | None = None) -> dict:
         """当前在架价：已确认价（CONFIRMED）与待发送改价单（PENDING）分列。"""
         self._require_label(label_id)
+        self._reject_if_in_transport(label_id)
         open_id = self.open_assignment.get(label_id)
         if open_id is None:
             raise DomainError("LABEL_NOT_ASSIGNED", f"标签 {label_id} 当前未挂牌")
@@ -1577,6 +1556,7 @@ class ESLService:
             "permits": [self._public_permit(p)
                         for p in sorted(self.permits.values(),
                                         key=lambda p: p["permit_id"])],
+            **self._transport_snapshot(),
             "clock": {"counter": self.clock.counter, "node": self.clock.node},
         }
 
@@ -1645,6 +1625,15 @@ class ESLService:
         }
 
     # ------------------------------------------------------------------
+    def _reject_if_in_transport(self, label_id: str) -> None:
+        """在途/待退回的签只能由运输交割流程处理，旧入口不能取走。"""
+        occupied = self.shipment_by_label_get(label_id)
+        if occupied is not None:
+            raise DomainError(
+                "LABEL_IN_TRANSIT",
+                f"价签 {label_id} 正在运输交割中（{occupied}），"
+                "不能通过挂牌/退回/调拨/检修入口取走")
+
     def _require_store(self, store_id):
         if store_id not in self.stores:
             raise DomainError("UNKNOWN_STORE", f"门店 {store_id} 不存在")

@@ -12,10 +12,11 @@ python3 run.py --db esl.db --port 8080
 ```
 
 ```bash
-python3 -m unittest discover -s tests   # 91 个测试（含 37 个检修许可测试）
+python3 -m unittest discover -s tests   # 132 个测试（含检修许可与运输交割）
 python3 examples/scenario.py            # 示例场景（甲店10元 → 乙店8元 → 甲店凭据迟到）
 python3 examples/scenario.py --decommission   # 门店清退示例（见下文）
 python3 examples/maintenance_scenario.py       # 检修许可全流程（含离线/撤销竞态/重启/清退续办）
+python3 examples/transport_scenario.py         # 运输交割（分批交货/拒收退回/清退改向/重启续办）
 ```
 
 ## 需求到设计的映射
@@ -284,6 +285,97 @@ python3 examples/maintenance_scenario.py --dir /tmp/maint-demo --port 18090
 自动化测试：`tests/test_maintenance.py`（37 个用例，含真实 HTTP 服务与
 终端代理对象对打、SQLite 文件重启、清退字节级保留校验、调拨原子性）。
 
+## 运输交割（货车分批交货）
+
+跨店调拨时，总部按运单把一批**挂在发货店**的价签整批交给承运人；货车可能
+分批到达，收货店可能逐块签接受或拒收。门店只有在真正收下某块签后才能使用它，
+漏件继续追踪，拒收的签要等实物退回才能重新挂牌。全部新事实写入同一个 SQLite
+事件日志（新事件类型），老数据库直接接续，承运人与总部仓库只需模拟登记。
+
+### 核心规则
+
+- **整批离架、全有或全无**：`POST /api/shipments` 给出运单号、发货店、收货店和
+  一组在发货店挂牌的价签。登记后整批签关闭原挂牌（`end_reason=shipped`）进入
+  在途。任一签未挂在发货店、已在其它运单/退回交接中、或整批离架后发货店可用
+  数量跌破下限，则**整批拒绝**且不写任何事件。发货店与收货店必须不同。
+- **在途占用**：在途/待退回的签不能被旧的挂牌、退回、直接调拨入口、检修签发
+  或另一张运单取走（`409 LABEL_IN_TRANSIT` / `LABEL_IN_SHIPMENT`）。原挂牌的
+  已展示价格与有效的迟到确认仍按原规则处理（写入确认补入旧租用历史）；开放中的
+  检修许可随物理签保留，签在新店挂牌后仍因该许可扣减可用数。
+- **两方记录、任意先后**：承运人逐签 `carrier-delivery`，收货店逐签
+  `receive`（`ACCEPT`/`REJECT`）。两方须就同一运单、价签、运送方向与接收方都
+  确认，才在收货店新建挂牌（`asg-ship-<运单>-<签>`）。同一块签只报一方时继续
+  等待另一方；部分签完成时其余签独立等待，运单不会提前报 `COMPLETE`
+  （`accepted_count` / `in_transit_count` / `awaiting` 逐签可见）。
+- **决定不可反改**：收货店作出接受或拒收后，再登记相反决定返回
+  `409 RECEIVER_ALREADY_DECIDED`。
+- **拒收退回**：拒收的签转为 `RETURN_PENDING`，须由承运人与退回接收方各确认
+  一次（承运人用 `carrier-delivery` 的退回方向，接收方用 `return`）才重新挂牌
+  （`asg-ret-<退回单>-<签>`）。发货店仍营业则退回发货店；发货店已冻结则退回
+  总部仓库。没扫到的签继续等待交接。
+- **清退改向**：
+  - 收货店受理清退后，尚未交割给它的签改为退回（保留了承运人此前的事实，
+    但原接收方未完成的记录清除，迟到的接收记录不能补回或完成新交接）；
+  - 发货店受理清退后，原本应退给它的签改交总部仓库（`HQ-WAREHOUSE`，可用
+    `POST /api/warehouse` 指定），须承运人与仓库**均**确认后才可重新挂牌；
+    承运人此前"交给发货店"的确认不再满足新交接；
+  - 已交割到退出门店的签按原清退规则释放，可立即被其它门店挂牌；
+  - 退出门店的运单与交接资料随清退物理清除（含承运人编号、记录单号），
+    其它门店的已完成交割及尚在途的签继续有效；清退结束的运单号不会再加到
+    后来的一次交割上。
+- **幂等与重送**：运单号、承运交付/收货决定/退回确认的 `record_id`（或
+  `message_id`）都是业务编号。原样重送返回原结果；同编号改内容返回
+  `409 SHIPMENT_ID_CONFLICT` / `RECORD_ID_CONFLICT`。旧运单号或原接收方的
+  记录不能完成后来的一次交割。
+- **中断续办**：所有事实在 SQLite 事件日志中。服务中断重开后，只报了一方、
+  正在退回或已有部分签交割的运单都能从同一状态继续；在途占用、交割结果与
+  挂牌不会因中断留下半笔（离架、结算挂牌都在单个事件中原子落盘）。
+
+### HTTP 入口（运输交割）
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| POST | `/api/shipments` | 登记运单 `{shipment_id?, from_store_id, to_store_id, label_ids, carrier_id?, registered_at?}`；`shipment_id` 省略时由总部生成 |
+| GET | `/api/shipments?store_id=&status=` | 运单列表（`store_id` 匹配发货店或收货店） |
+| GET | `/api/shipments/{shipment_id}` | 运单详情：整体状态、逐签去向、`awaiting`（还缺哪一方的交接记录） |
+| POST | `/api/shipments/{sid}/labels/{lid}/carrier-delivery` | 承运人登记交付 `{direction?: FORWARD\|RETURN, counterparty?, record_id?}` |
+| POST | `/api/shipments/{sid}/labels/{lid}/receive` | 收货店接受/拒收 `{decision: ACCEPT\|REJECT, record_id?}` |
+| POST | `/api/shipments/{sid}/labels/{lid}/return` | 退回交接确认 `{party: CARRIER\|SENDER\|WAREHOUSE, record_id?}` |
+| GET | `/api/labels/{label_id}/shipment` | 某物理签当前运输交割状态 |
+| POST | `/api/warehouse` | 指定/创建总部仓库 `{store_id?, name?}` |
+| GET | `/api/warehouse` | 总部仓库编号与可用数 |
+| GET | `/api/state` | 全量投影新增 `shipments`、`warehouse` |
+
+`awaiting` 取值：`CARRIER_DELIVERY`、`RECEIVER_DECISION`、`CARRIER_RETURN`、
+`SENDER_RETURN`、`WAREHOUSE_RETURN`。
+
+### curl 速览（运输交割）
+
+```bash
+B=http://127.0.0.1:8080
+# 总部登记运单：D1/D2 从甲店整批交承运人，进入在途
+curl -X POST $B/api/shipments -d '{"shipment_id":"WAY-1","from_store_id":"jia",
+  "to_store_id":"yi","label_ids":["D1","D2"],"carrier_id":"CARRIER-A"}'
+# 承运人先报 D1 已交给乙店；收货店后报接受 -> 双方到齐才在乙店挂牌
+curl -X POST $B/api/shipments/WAY-1/labels/D1/carrier-delivery -d '{"record_id":"CAR-1"}'
+curl -X POST $B/api/shipments/WAY-1/labels/D1/receive -d '{"decision":"ACCEPT","record_id":"REC-1"}'
+# D2 拒收 -> 待退回：承运人与发货店都确认后退回甲店重新挂牌
+curl -X POST $B/api/shipments/WAY-1/labels/D2/receive -d '{"decision":"REJECT"}'
+curl -X POST $B/api/shipments/WAY-1/labels/D2/carrier-delivery -d '{}'
+curl -X POST $B/api/shipments/WAY-1/labels/D2/return -d '{"party":"SENDER"}'
+# 运单去向与还缺哪一方
+curl $B/api/shipments/WAY-1
+# 发货店冻结后，应退给它的签改交总部仓库（须承运人与仓库均确认）
+curl -X POST $B/api/warehouse -d '{"store_id":"WH-1","name":"中心仓"}'
+```
+
+端到端演示（含重启续办与清退改向，每步带断言）：
+
+```bash
+python3 examples/transport_scenario.py
+python3 -m unittest tests.test_transport tests.test_transport_api
+```
+
 ## HTTP API
 
 | 方法 | 路径 | 说明 |
@@ -313,6 +405,13 @@ python3 examples/maintenance_scenario.py --dir /tmp/maint-demo --port 18090
 | GET | `/api/permits` · `/api/permits/{id}` · `/api/labels/{id}/permits` | 许可列表/详情/按物理签查询 |
 | GET | `/api/terminal/{tid}/sync` | 维修终端拉取许可与待裁定撤销请求 |
 | POST | `/api/terminal/{tid}/reports` | 终端回报 `START/COMPLETE/REVOKE_ACK/REVOKE_DENIED`（`message_id` 幂等） |
+| POST | `/api/shipments` | 登记运单（整批签离架进入在途，全有或全无；编号重送幂等） |
+| GET | `/api/shipments` · `/api/shipments/{sid}` | 运单列表 / 详情（逐签去向与还缺哪一方） |
+| POST | `/api/shipments/{sid}/labels/{lid}/carrier-delivery` | 承运人逐签登记已交给收货方 |
+| POST | `/api/shipments/{sid}/labels/{lid}/receive` | 收货店逐签接受/拒收（决定不可反改） |
+| POST | `/api/shipments/{sid}/labels/{lid}/return` | 拒收签的退回交接（承运人 + 发货店/总部仓库） |
+| GET | `/api/labels/{id}/shipment` | 某物理签当前运输交割状态 |
+| POST/GET | `/api/warehouse` | 总部仓库（接收退给已冻结发货店的价签） |
 
 价格以元输入（`price: 10`）、内部以分存储比较。所有命令按客户端单号幂等，
 重复提交返回原结果，适合离线重传。

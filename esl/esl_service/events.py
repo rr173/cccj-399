@@ -21,6 +21,32 @@ INTERVAL_CORRECTED = "IntervalCorrected"
 # 消费者凭据（理赔）登记
 CLAIM_FILED = "ClaimFiled"
 
+# ---- 运输交割（跨店调拨的运单 / 交接记录）----
+# SHIPMENT_REGISTERED        总部登记运单：整批签离开发货店挂牌进入在途
+# SHIPMENT_CARRIER_DELIVERED 承运人逐签登记已交给收货方
+# SHIPMENT_RECEIVED          收货店逐签接受（在收货店新建挂牌）
+# SHIPMENT_REJECTED          收货店逐签拒收（签转待退回）
+# SHIPMENT_RETURN_CONFIRMED  承运人 / 发货店确认拒收签的退回交接（双方到齐才重新挂牌）
+SHIPMENT_REGISTERED = "ShipmentRegistered"
+SHIPMENT_CARRIER_DELIVERED = "ShipmentCarrierDelivered"
+SHIPMENT_RECEIVED = "ShipmentReceived"
+SHIPMENT_REJECTED = "ShipmentRejected"
+SHIPMENT_RETURN_CONFIRMED = "ShipmentReturnConfirmed"
+SHIPMENT_REDIRECTED = "ShipmentRedirected"
+
+SCHEDULED_STORE_REGISTERED = "ScheduledStoreRegistered"
+
+# 运输交割事件描述物理签在运单中的去向，属于物理签生命周期事实：
+# 门店清退把它们当作**交接资料**清除，但清除前后都会据重放结果做改向裁定。
+SHIPMENT_EVENT_TYPES = frozenset({
+    SHIPMENT_REGISTERED,
+    SHIPMENT_CARRIER_DELIVERED,
+    SHIPMENT_RECEIVED,
+    SHIPMENT_REJECTED,
+    SHIPMENT_RETURN_CONFIRMED,
+    SHIPMENT_REDIRECTED,
+})
+
 # 门店最少可用价签数下限（总部按店设置，默认 0）
 MIN_AVAILABLE_SET = "MinAvailableSet"
 

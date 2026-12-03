@@ -33,10 +33,24 @@
   GET  /api/permits?label_id=&store_id=&status=  检修许可列表
   GET  /api/permits/{id}                   检修许可详情（含各次回报）
   GET  /api/labels/{id}/permits            某物理签的全部检修许可
+  POST /api/shipments                      登记运单（整批签离架进入在途）
+                                           {shipment_id?, from_store_id, to_store_id,
+                                            label_ids, carrier_id?, registered_at?}
+  GET  /api/shipments?store_id=&status=    运单列表（含每块签的去向与待交接方）
+  GET  /api/shipments/{sid}                运单详情（逐签：已接收/待退回/还缺哪一方）
+  POST /api/shipments/{sid}/labels/{lid}/carrier-delivery
+                                           承运人登记已交给收货方 {direction?, counterparty?, record_id?}
+  POST /api/shipments/{sid}/labels/{lid}/receive
+                                           收货店接受/拒收 {decision: ACCEPT|REJECT, record_id?}
+  POST /api/shipments/{sid}/labels/{lid}/return
+                                           退回交接确认 {party: CARRIER|SENDER|WAREHOUSE, record_id?}
+  GET  /api/labels/{id}/shipment           某物理签当前运输交割状态
+  POST /api/warehouse                      指定/创建总部仓库 {store_id?, name?}
+  GET  /api/warehouse                      总部仓库
   GET  /api/terminal/{tid}/sync           维修终端拉取许可与撤销请求
   POST /api/terminal/{tid}/reports        终端回报（单条或 {reports:[...]}）
   GET  /api/events                         事件日志
-  GET  /api/state                          全量投影快照
+  GET  /api/state                          全量投影快照（含 shipments / warehouse）
   POST /api/admin/reset                    清空（仅演示用）
   GET  /                                   演示前端
 """
@@ -174,6 +188,35 @@ class Api:
         m = re.fullmatch(r"/api/stores/([^/]+)/decommission", path)
         if m:
             return s.decommission_store(m.group(1))
+        if path == "/api/shipments":
+            return s.register_shipment(
+                body.get("shipment_id") or body.get("waybill_id"),
+                _req(body, "from_store_id"), _req(body, "to_store_id"),
+                body.get("label_ids") if body.get("label_ids") is not None
+                else body.get("labels"),
+                carrier_id=body.get("carrier_id"),
+                registered_at=body.get("registered_at"),
+            )
+        m = re.fullmatch(
+            r"/api/shipments/([^/]+)/labels/([^/]+)/(carrier-delivery|receive|return)",
+            path)
+        if m:
+            sid, lid, action = m.groups()
+            if action == "carrier-delivery":
+                return s.carrier_deliver(
+                    sid, lid, direction=body.get("direction"),
+                    counterparty=body.get("counterparty"),
+                    record_id=body.get("record_id") or body.get("message_id"))
+            if action == "receive":
+                return s.receiver_decide(
+                    sid, lid, _req(body, "decision"),
+                    record_id=body.get("record_id") or body.get("message_id"))
+            return s.confirm_return(
+                sid, lid, _req(body, "party"),
+                counterparty=body.get("counterparty"),
+                record_id=body.get("record_id") or body.get("message_id"))
+        if path == "/api/warehouse":
+            return s.register_warehouse(body.get("store_id"), body.get("name", "总部仓库"))
         m = re.fullmatch(r"/api/stores/([^/]+)/min-available", path)
         if m:
             return s.set_min_available(m.group(1), _floor_value(body))
@@ -239,6 +282,17 @@ class Api:
         m = re.fullmatch(r"/api/permits/([^/]+)", path)
         if m:
             return s.get_permit(m.group(1))
+        if path == "/api/shipments":
+            return {"shipments": s.list_shipments(
+                store_id=store_id, status=query.get("status", [None])[0])}
+        m = re.fullmatch(r"/api/shipments/([^/]+)", path)
+        if m:
+            return s.get_shipment(m.group(1))
+        if path == "/api/warehouse":
+            return s.get_warehouse()
+        m = re.fullmatch(r"/api/labels/([^/]+)/shipment", path)
+        if m:
+            return s.get_label_shipment_status(m.group(1))
         m = re.fullmatch(r"/api/terminal/([^/]+)/sync", path)
         if m:
             return s.terminal_sync(m.group(1))
@@ -328,7 +382,8 @@ class Handler(BaseHTTPRequestHandler):
         except DomainError as e:
             code = 404 if e.code in ("NOT_FOUND", "UNKNOWN_TICKET",
                                      "UNKNOWN_CLAIM", "UNKNOWN_PAYMENT",
-                                     "UNKNOWN_DECOMMISSION", "UNKNOWN_PERMIT") else 409
+                                     "UNKNOWN_DECOMMISSION", "UNKNOWN_PERMIT",
+                                     "UNKNOWN_SHIPMENT", "UNKNOWN_SHIPMENT_LABEL") else 409
             self._send_json(code, {"error": e.code, "message": e.message})
         except Exception as e:  # noqa: BLE001 - 兜底，返回 500 而不中断服务
             self._send_json(500, {"error": "INTERNAL", "message": str(e)})

@@ -171,6 +171,12 @@ class EventStore:
             else:
                 shared.update(vals)
         shared.update(n for n in (other_store_names or []) if n)
+        # 已随清退结束的运单号只需保留单号本身（不含任何门店归属或交接
+        # 内容），用于拒绝旧运单号被后来的一次交割复用，不参与残留判定。
+        shared.update(self.retired_shipment_ids())
+        # 通用方向/角色词不是门店独有标识：它们会合法地出现在仍在营业
+        # 一方的交接事件与总部仓库登记里。
+        shared.update({"RETURN", "FORWARD", "SENDER", "WAREHOUSE", "CARRIER"})
         return sorted(mine - shared - {store_id})
 
     def reset(self) -> None:
@@ -204,6 +210,24 @@ class EventStore:
             row = self._conn.execute(
                 "SELECT value FROM meta WHERE key=?", (key,)).fetchone()
         return json.loads(row["value"]) if row else None
+
+    # ------------------------------------------------------------------
+    # 已结束的运单号（仅编号本身，不随门店清退丢失）
+    # ------------------------------------------------------------------
+    def retire_shipment(self, shipment_id: str) -> None:
+        with self._lock:
+            ids = set(self.get_meta("retired_shipments") or [])
+            if shipment_id in ids:
+                return
+            ids.add(shipment_id)
+            self._conn.execute(
+                "INSERT INTO meta(key, value) VALUES ('retired_shipments', ?)"
+                " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (json.dumps(sorted(ids)),))
+            self._conn.commit()
+
+    def retired_shipment_ids(self) -> list:
+        return list(self.get_meta("retired_shipments") or [])
 
     # ------------------------------------------------------------------
     # 清退登记 / 付款单
@@ -391,8 +415,13 @@ class EventStore:
                 "SELECT event_id FROM events"
                 " WHERE type NOT IN (" + ",".join("?" * len(PERMIT_EVENT_TYPES)) + ")"
                 " AND (json_extract(payload, '$.store_id') = ?"
-                " OR json_extract(payload, '$.to_store_id') = ?)",
-                (*sorted(PERMIT_EVENT_TYPES), store_id, store_id)).fetchall()
+                " OR (type <> 'ShipmentRedirected' AND ("
+                "      json_extract(payload, '$.to_store_id') = ?"
+                "   OR json_extract(payload, '$.from_store_id') = ?"
+                "   OR json_extract(payload, '$.original_to_store_id') = ?"
+                "   OR json_extract(payload, '$.return_store_id') = ?)))",
+                (*sorted(PERMIT_EVENT_TYPES), store_id, store_id,
+                 store_id, store_id, store_id)).fetchall()
             if rows:
                 raise sqlite3.DatabaseError(
                     "该门店事件仍在事件表中: "
@@ -431,13 +460,33 @@ class EventStore:
             if self.path != ":memory:":
                 # 完成前再扫一遍事件日志中是否还有该店独有标识（防止清理
                 # 之外残留的副本，例如极端情况下的事件重写）。
-                # 保留的检修许可事件不在清理范围内，跳过。
+                # 保留的检修许可事件不在清理范围内，跳过。改向事件已由
+                # 删除步骤按归属店筛选（归属仍在营业的一方），其重述的
+                # 交接事实可能包含与退出方共享的通用词，不参与标识判定。
                 leftover = [
                     ev["event_id"] for ev in self.load_all()
                     if ev["type"] not in PERMIT_EVENT_TYPES
                     and isinstance(ev["payload"], dict)
+                    and ev["type"] != "ShipmentRedirected"
                     and any(n in json.dumps(ev["payload"], ensure_ascii=False)
                             for n in needles)]
+                # 改向事件只允许仍营业一方的归属；退出方编号不得作为
+                # 归属店或改向来源出现在库中。
+                redirect_left = [
+                    ev["event_id"] for ev in self.load_all()
+                    if ev["type"] == "ShipmentRedirected"
+                    and (ev["payload"].get("store_id") == store_id
+                        or ev["payload"].get("redirected_from") == store_id
+                        or ev["payload"].get("from_store_id") == store_id
+                        or ev["payload"].get("original_to_store_id") == store_id
+                        or ev["payload"].get("return_store_id") == store_id
+                        or any((ca or {}).get("store_id") == store_id
+                               for ca in ev["payload"].get(
+                                   "closed_assignments") or []))]
+                if redirect_left:
+                    raise sqlite3.DatabaseError(
+                        "改向事件仍指向已清退门店: "
+                        + ",".join(redirect_left[:5]))
                 if leftover:
                     raise sqlite3.DatabaseError(
                         "事件日志仍含该店资料: " + ",".join(leftover[:5]))
@@ -450,16 +499,26 @@ class EventStore:
             return {"finished_at": finished_at}
 
     def _delete_store_events_tx(self, store_id: str) -> int:
-        """删除 payload 中出现该门店编号的全部事件（检修许可事件保留）。"""
+        """删除 payload 中出现该门店编号的全部事件（检修许可事件保留）。
+
+        运输交割事件属于"交接资料"，按运单涉及的门店判定归属：发货店、
+        原收货店、退回接收方或改向后的归属店命中即删除。仍在进行的交接
+        由冻结后写入的改向事件（归属仍在营业的一方）延续。
+        """
         permit_placeholders = ",".join("?" * len(PERMIT_EVENT_TYPES))
         cur = self._conn.execute(
             f"DELETE FROM events WHERE type NOT IN ({permit_placeholders})"
             " AND (json_extract(payload, '$.store_id') = ?"
-            " OR json_extract(payload, '$.to_store_id') = ?"
+            " OR (type <> 'ShipmentRedirected' AND ("
+            "      json_extract(payload, '$.to_store_id') = ?"
+            "   OR json_extract(payload, '$.from_store_id') = ?"
+            "   OR json_extract(payload, '$.original_to_store_id') = ?"
+            "   OR json_extract(payload, '$.return_store_id') = ?))"
             " OR (json_type(payload, '$.store_id') IS NULL"
             "     AND instr(payload, ?) > 0))",
             (*sorted(PERMIT_EVENT_TYPES),
-             store_id, store_id, json.dumps(store_id)))
+             store_id, store_id, store_id, store_id, store_id,
+             json.dumps(store_id)))
         return cur.rowcount or 0
 
     def _scan_file(self, needles: list, other_store_names: list) -> list:
